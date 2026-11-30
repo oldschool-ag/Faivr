@@ -18,7 +18,7 @@
 // Plain JavaScript on purpose: the admin command runs with node and no build step. No billing
 // provider is reached from here.
 import { randomUUID } from "node:crypto";
-import { administrator, applyDueSubscriptionDates, endSubscriptionByAdmin, grantSubscriptionByOrder, INVOICE, liveBoxPlan, OrderError, parseOrderDate, workflowsCoveringPlan } from "./subscriptionOrders.mjs";
+import { administrator, applyDueSubscriptionDates, endSubscriptionByAdmin, billedPeriod, grantSubscriptionByOrder, INVOICE, liveBoxPlan, OrderError, parseOrderDate, periodsOverlap, workflowsCoveringPlan } from "./subscriptionOrders.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -289,6 +289,15 @@ export async function assignPlan(client, input) {
   if (plan.status !== "active") throw new OrderError("plan_retired");
   const live = await liveBoxPlan(client, input.tenantId, input.instanceId, now);
   if (live) throw new OrderError(`box_has_a_plan:${live.id}:${live.plan_id}`);
+  // Codex P2: a backdated plan never overlaps an earlier plan's period on this box (the invoice would
+  // bill the box price, and the workflows granted with each plan, twice for those days)
+  const requested = { start: startsAt.getTime(), stop: endsAt ? endsAt.getTime() : null };
+  for (const row of (await client.query("SELECT id,plan_id,starts_at,ends_at FROM company_os_box_plans WHERE tenant_id=$1 AND instance_id=$2 ORDER BY starts_at", [input.tenantId, input.instanceId])).rows) {
+    const period = { start: new Date(row.starts_at).getTime(), stop: row.ends_at ? new Date(row.ends_at).getTime() : null };
+    if (periodsOverlap(requested, period)) {
+      throw new OrderError(`box_plan_period_overlaps:${row.plan_id}:${new Date(period.start).toISOString().slice(0, 10)}:${period.stop === null ? "open" : new Date(period.stop).toISOString().slice(0, 10)}`, 409);
+    }
+  }
   // one currency per box: invoices never add up amounts in different currencies
   const otherCurrency = await client.query(
     "SELECT currency FROM company_os_box_plans WHERE tenant_id=$1 AND instance_id=$2 AND currency<>$3 UNION ALL SELECT COALESCE(s.invoice_currency,b.currency) FROM company_os_bundle_subscriptions s JOIN company_os_function_bundles b ON b.id=s.bundle_id WHERE s.tenant_id=$1 AND s.instance_id=$2 AND s.billing_provider='invoice' AND COALESCE(s.invoice_currency,b.currency)<>$3",
@@ -476,12 +485,9 @@ export async function invoiceLines(client, input) {
     `SELECT s.id,s.tenant_id,s.instance_id,s.bundle_id,s.copy_number,s.billing_description,s.subscription_state,s.billing_starts_at,s.entitled_at,s.billing_ends_at,s.cancel_effective_at,s.stopped_at,s.invoice_monthly_cents,s.pre_plan_monthly_cents,s.included_in_plan,s.box_plan_id,s.created_at,b.monthly_price_cents,COALESCE(s.invoice_currency,b.currency) AS currency,COALESCE(s.invoice_kind,b.kind) AS kind,COALESCE(s.invoice_allowance_usd_cents,CASE WHEN b.kind='agent' THEN 0 ELSE b.ai_allowance_usd_cents END) AS allowance_usd_cents FROM company_os_bundle_subscriptions s JOIN company_os_function_bundles b ON b.id=s.bundle_id WHERE s.billing_provider='invoice' AND ($1::uuid IS NULL OR s.tenant_id=$1::uuid) AND ($2::uuid IS NULL OR s.instance_id=$2::uuid) ORDER BY s.created_at`,
     scope,
   )).rows.map((row) => {
-    const start = new Date(row.billing_starts_at ?? row.entitled_at ?? row.created_at).getTime();
-    const stops = [row.stopped_at, row.subscription_state === "cancel_at_period_end" ? row.cancel_effective_at : null, row.billing_ends_at].filter(Boolean).map((value) => new Date(value).getTime());
-    // a subscription on a plan stops with that plan, whatever later end it has of its own
-    const linkedEnd = row.box_plan_id && anyPlanById.get(row.box_plan_id)?.ends_at ? new Date(anyPlanById.get(row.box_plan_id).ends_at).getTime() : null;
-    if (linkedEnd !== null) stops.push(linkedEnd);
-    const stop = stops.length ? Math.min(...stops) : null;
+    // a subscription on a plan stops with that plan, whatever later end it has of its own; the grant's
+    // overlap check uses the same period (billedPeriod)
+    const { start, stop } = billedPeriod(row, row.box_plan_id ? anyPlanById.get(row.box_plan_id)?.ends_at ?? null : null);
     return { ...row, start, stop, days: daysWithin(month, start, stop) };
   }).filter((row) => row.days > 0);
   const items = (await client.query(`SELECT * FROM company_os_invoice_items WHERE invoice_month=$3 AND ${scoped} ORDER BY created_at`, [...scope, month.start.toISOString().slice(0, 10)])).rows;

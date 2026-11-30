@@ -18,7 +18,7 @@ async function withSubscriptionAccess<T>(tenantId: string, instanceId: string, s
   const client = await getPgPool().connect();
   try {
     await client.query("BEGIN");
-    const { access } = await lockedSubscriptionAccess(client, { tenantId, instanceId, subscriptionId, now: new Date() });
+    const { access } = await lockedSubscriptionAccess(client, { tenantId, instanceId, subscriptionId });
     const result = await work(client, access as Access);
     await client.query("COMMIT");
     return result;

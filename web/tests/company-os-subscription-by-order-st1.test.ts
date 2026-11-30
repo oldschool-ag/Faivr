@@ -505,6 +505,51 @@ describe("ST1: a subscription by order (billed by invoice)", () => {
     await expect(agent("assistant-c")).rejects.toThrow("agent_needs_a_workflow_on_the_box");
   });
 
+  // Codex P2: the time is read once the box lock is held; a wait for the lock across the end decides "ended"
+  function slowBoxLock(ms: number, before: () => Promise<void>) {
+    const connect = holder.pool.connect.bind(holder.pool);
+    holder.pool.connect = (async () => {
+      const client = await connect();
+      const query = client.query.bind(client);
+      client.query = (async (text: unknown, params?: unknown) => {
+        const result = await query(text as string, params as unknown[]);
+        if (typeof text === "string" && text.startsWith("SELECT 1 FROM company_os_instance_keys") && text.includes("FOR UPDATE")) {
+          await before();
+          await new Promise((resolve) => setTimeout(resolve, ms));
+        }
+        return result;
+      }) as typeof client.query;
+      return client;
+    }) as typeof holder.pool.connect;
+    return () => { holder.pool.connect = connect as typeof holder.pool.connect; };
+  }
+
+  it("Codex P2: an activation whose box lock wait runs past the order's end date is refused", async () => {
+    const granted = await grant({ endsOn: "2099-12-31" });
+    const installationId = (await bodyOf(await install())).installationId as string;
+    // the end date lies 150 ms ahead when the lock is asked for; the lock answers 400 ms later
+    const restore = slowBoxLock(400, () => holder.pool.query("UPDATE company_os_bundle_subscriptions SET billing_ends_at=$2 WHERE id=$1", [granted.subscriptionId, new Date(Date.now() + 150).toISOString()]).then(() => undefined));
+    try {
+      expect(await activate(installationId)).toMatchObject({ status: 409, body: { error: "subscription_state_mismatch" } });
+    } finally {
+      restore();
+    }
+  });
+
+  it("Codex P2: an update confirmation whose box lock wait runs past the order's end date is refused", async () => {
+    const granted = await grant({ endsOn: "2099-12-31" });
+    const { installationId } = await installAndActivate();
+    const next = await publish("1.3.0");
+    const restore = slowBoxLock(400, () => holder.pool.query("UPDATE company_os_bundle_subscriptions SET billing_ends_at=$2 WHERE id=$1", [granted.subscriptionId, new Date(Date.now() + 150).toISOString()]).then(() => undefined));
+    try {
+      expect(await confirmUpdate(installationId, next)).toMatchObject({ status: 409, body: { error: "subscription_state_mismatch" } });
+    } finally {
+      restore();
+    }
+    const row = await holder.pool.query("SELECT installed_version_id FROM company_os_installations WHERE id=$1", [installationId]);
+    expect(row.rows[0].installed_version_id).toBe(versionId);
+  });
+
   it("refuses a grant that would be wrong, with a reason", async () => {
     const refuse = (input: Partial<Parameters<typeof grantSubscriptionByOrder>[1]>) => grantSubscriptionByOrder(holder.pool, { tenantId, instanceId: appliance.instanceId, bundleId: BUNDLE, startsOn: today(), administrator: ADMIN, ...input });
     await expect(refuse({ administrator: " " })).rejects.toThrow("administrator_required");

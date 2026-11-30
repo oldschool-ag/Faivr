@@ -78,9 +78,33 @@ export function subscriptionAccess(row, now = new Date()) {
   return KEEP_STATES.includes(row.subscription_state) ? "keep" : null;
 }
 
-/** The box's lock first (the lock order of assign, grant and both ends), then the subscription and its plan. */
-export async function lockedSubscriptionAccess(client, { tenantId, instanceId, subscriptionId, now = new Date() }) {
+/**
+ * ST1 (Codex P2): the period a subscription by order is billed for, exactly as the invoice counts it
+ * (invoiceLines): from its billing start to the earliest of its stop, its administrator's end, its
+ * order end date and the end of the plan it rides on; `stop` null is open-ended. In milliseconds.
+ */
+export function billedPeriod(row, planEndsAt = null) {
+  const start = new Date(row.billing_starts_at ?? row.entitled_at ?? row.created_at).getTime();
+  const stops = [row.stopped_at, row.subscription_state === "cancel_at_period_end" ? row.cancel_effective_at : null, row.billing_ends_at].filter(Boolean).map((value) => new Date(value).getTime());
+  if (planEndsAt) stops.push(new Date(planEndsAt).getTime());
+  return { start, stop: stops.length ? Math.min(...stops) : null };
+}
+
+/** Two periods [start, stop) overlap; a null stop is open-ended. */
+export function periodsOverlap(a, b) {
+  return (b.stop === null || a.start < b.stop) && (a.stop === null || b.start < a.stop);
+}
+
+const isoOrOpen = (ms) => (ms === null ? "open" : new Date(ms).toISOString().slice(0, 10));
+
+/**
+ * The box's lock first (the lock order of assign, grant and both ends), then the subscription and
+ * its plan. The time is read once the lock is held (Codex P2): a wait for the lock that runs past an
+ * end date decides with the time after the wait. `clock` is for tests.
+ */
+export async function lockedSubscriptionAccess(client, { tenantId, instanceId, subscriptionId, clock = () => new Date() }) {
   await client.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
+  const now = clock();
   const found = await client.query(
     "SELECT s.*,p.ended_by AS plan_ended_by,p.ends_at AS plan_ends_at FROM company_os_bundle_subscriptions s LEFT JOIN company_os_box_plans p ON p.id=s.box_plan_id WHERE s.id=$1 AND s.tenant_id=$2 AND s.instance_id=$3",
     [subscriptionId, tenantId, instanceId],
@@ -139,6 +163,17 @@ export async function grantSubscriptionByOrder(client, input) {
     [input.tenantId, input.instanceId, input.bundleId, copyNumber],
   );
   if (live.rowCount) throw new OrderError(`subscription_exists:${live.rows[0].id}:${live.rows[0].subscription_state}:${live.rows[0].billing_provider ?? "none"}`);
+  // Codex P2: a backdated grant never overlaps an earlier subscription by order of the same function
+  // and copy on this box (the invoice would bill those days twice)
+  const earlier = await client.query(
+    "SELECT s.*,p.ends_at AS plan_ends_at FROM company_os_bundle_subscriptions s LEFT JOIN company_os_box_plans p ON p.id=s.box_plan_id WHERE s.tenant_id=$1 AND s.instance_id=$2 AND s.bundle_id=$3 AND s.copy_number=$4 AND s.billing_provider=$5 ORDER BY s.created_at",
+    [input.tenantId, input.instanceId, input.bundleId, copyNumber, INVOICE],
+  );
+  const requested = { start: startsAt.getTime(), stop: endsAt ? endsAt.getTime() : null };
+  for (const row of earlier.rows) {
+    const period = billedPeriod(row, row.plan_ends_at);
+    if (periodsOverlap(requested, period)) throw new OrderError(`subscription_period_overlaps:${row.id}:${isoOrOpen(period.start)}:${isoOrOpen(period.stop)}`, 409);
+  }
 
   // ST1 plans: every workflow is billed at its list price (the catalog entry's monthly price),
   // kept with the grant; a grant on a box with a plan rides on that plan

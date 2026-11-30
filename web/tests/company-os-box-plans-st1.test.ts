@@ -377,6 +377,30 @@ describe("ST1 plans: what Old School invoices per box", () => {
     expect(january.find((line) => line.line === "subtotal")?.amountCents).toBe(2903 + 2 * 5197 - 2598);
   });
 
+  it("Codex P2: a backdated plan that overlaps the earlier plan's period is refused, and January bills each day once", async () => {
+    const old = await assign(appliance.instanceId, { startsOn: "2027-01-01" });
+    // the old plan ends on 15 January (00:00), its workflows with it
+    await endPlan(holder.pool, { boxPlanId: old.boxPlanId, graceDays: 0, administrator: ADMIN, now: new Date("2027-01-15T00:00:00.000Z") });
+    await otherPlan("next-plan", { name: "Next plan" });
+    await setPlanFunction(holder.pool, { planId: "next-plan", bundleId: "customers", granted: true, administrator: ADMIN });
+    const replace = (startsOn: string) => assignPlan(holder.pool, { tenantId, instanceId: appliance.instanceId, planId: "next-plan", startsOn, administrator: ADMIN, now: new Date("2027-01-16T00:00:00.000Z") });
+    await expect(replace("2027-01-01")).rejects.toThrow(`box_plan_period_overlaps:${PLAN}:2027-01-01:2027-01-15`);
+    expect((await holder.pool.query("SELECT count(*)::int AS n FROM company_os_box_plans WHERE instance_id=$1", [appliance.instanceId])).rows[0].n).toBe(1);
+    await expect(replace("2027-01-16")).resolves.toMatchObject({ planId: "next-plan", startsAt: "2027-01-16T00:00:00.000Z" });
+    const january = await invoiceLines(holder.pool, { month: "2027-01" });
+    // 1 to 14 January on the old plan, 16 to 31 January on the new one: each day billed once
+    expect(kinds(january, "box").map((line) => [line[1], line[3]])).toEqual([["Truchsess box, monthly", "14 of 31 days"], ["Next plan, monthly", "16 of 31 days"]]);
+    expect(kinds(january, "workflow").map((line) => line[3])).toEqual(["14 of 31 days", "16 of 31 days"]);
+  });
+
+  it("Codex P2: a backdated workflow grant that overlaps an earlier grant of the same function and copy is refused", async () => {
+    await grant(appliance.instanceId, "extra-workflow", { startsOn: "2027-01-01", endsOn: "2027-01-15" });
+    await applyDueSubscriptionDates(holder.pool, { now: new Date("2027-01-16T00:00:00.000Z") });
+    const again = (startsOn: string) => grant(appliance.instanceId, "extra-workflow", { startsOn, now: new Date("2027-01-16T00:00:00.000Z") });
+    await expect(again("2027-01-10")).rejects.toThrow(/^subscription_period_overlaps:[0-9a-f-]{36}:2027-01-01:2027-01-15$/);
+    await expect(again("2027-01-15")).resolves.toMatchObject({ subscriptionState: "active" });
+  });
+
   it("Codex P2: a month with a plan before VAT and a plan with VAT applies each plan's basis", async () => {
     await otherPlan("net-plan");
     await otherPlan("gross-plan", { boxChf: "108.10", pricesExcludeVat: false });
