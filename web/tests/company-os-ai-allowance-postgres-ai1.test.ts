@@ -1,10 +1,15 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+const holder = vi.hoisted(() => ({ pool: null as unknown as import("pg").Pool }));
+vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 import { assignPlan, definePlan, planList, setPlanFunction, setVatRate } from "@/lib/companyOs/boxPlans.mjs";
 import { registerAiKey, topUpByBox, topUpOffer } from "@/lib/companyOs/aiAllowance.mjs";
+import { topUpForAppliance } from "@/lib/companyOs/privateStore";
 import { applyStoreMigrations, readMigrations } from "../scripts/run-store-migrations.mjs";
 
 /**
@@ -65,6 +70,9 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
   });
 
   afterAll(async () => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    if (holder.pool) await holder.pool.end();
     if (!admin) return;
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await admin.end();
@@ -110,5 +118,63 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
     // the limits OpenRouter was given rise one after the other, never from the same starting point
     expect(limits).toEqual([11000, 19000]);
     expect(await topUpOffer(admin, { tenantId, instanceId: box, now: NOW })).toMatchObject({ leftChfCents: 0 });
+  });
+
+  it("the store route's own transaction holds the lock: two simultaneous top-ups through it never pass the cap", async () => {
+    const other = randomUUID();
+    await admin.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem','box 2',now())", [tenantId, other]);
+    await assignPlan(admin, { tenantId, instanceId: other, planId: PLAN, startsOn: "2026-12-01", administrator: ADMIN, now: new Date("2026-11-30T12:00:00.000Z") });
+    await registerAiKey(admin, { tenantId, instanceId: other, keyHash: "box2hash0123456789abcdef", administrator: ADMIN });
+    holder.pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}`, max: 4 });
+    vi.stubEnv("OPENROUTER_MANAGEMENT_KEY", "management-key-for-the-test");
+    vi.stubEnv("OPENROUTER_API_BASE", "");
+    const patched: number[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      patched.push(Math.round(JSON.parse(String(init?.body)).limit * 100));
+      return Response.json({ data: {} });
+    }));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    try {
+      const first = () => topUpForAppliance({ tenantId, instanceId: other, amountChfCents: 10000, requestedBy: "Anna" });
+      const results = await Promise.allSettled([first(), first(), first()]);
+      expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "fulfilled", "rejected"]);
+      expect((results.find((result) => result.status === "rejected") as PromiseRejectedResult).reason).toMatchObject({ code: "top_up_cap_reached_ask_old_school" });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(patched).toEqual([3000 + 8000, 3000 + 16000]);
+    const bought = await admin.query("SELECT sum(amount_cents)::int AS chf FROM company_os_ai_top_ups WHERE instance_id=$1", [other]);
+    expect(bought.rows[0].chf).toBe(20000);
+  });
+
+  it("the admin commands register, list, sync and unregister a key; ai-limit-sync refuses without the management key", async () => {
+    const box3 = randomUUID();
+    await admin.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem','box 3',now())", [tenantId, box3]);
+    const database = new URL(url as string);
+    database.searchParams.set("options", `-c search_path=${schema}`);
+    const run = (...args: string[]) => new Promise<{ code: number; out: string; err: string }>((resolve) => {
+      const env = { ...process.env, DATABASE_URL: database.toString() } as Record<string, string | undefined>;
+      delete env.OPENROUTER_MANAGEMENT_KEY;
+      execFile(process.execPath, [path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../scripts/company-os-store-admin.mjs"), ...args], { env: env as NodeJS.ProcessEnv }, (error, out, err) =>
+        resolve({ code: error ? Number((error as { code?: number }).code ?? 1) : 0, out, err }));
+    });
+    const hash = "box3hash0123456789abcdef";
+    const registered = await run("register-ai-key", "--tenant", tenantId, "--instance", box3, "--hash", hash, "--label", "box 3", "--by", ADMIN);
+    expect(registered.code, registered.err).toBe(0);
+    expect(JSON.parse(registered.out)).toEqual({ aiKey: { tenantId, instanceId: box3, label: "box 3" } });
+    const listed = await run("ai-keys");
+    expect(listed.code, listed.err).toBe(0);
+    expect(JSON.parse(listed.out).aiKeys).toEqual(expect.arrayContaining([expect.objectContaining({ instanceId: box3, label: "box 3", boxLabel: "box 3", limitUsdCents: null })]));
+    expect(listed.out).not.toContain(hash);
+    const refused = await run("ai-limit-sync", "--tenant", tenantId, "--instance", box3, "--by", ADMIN);
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toContain("type the OpenRouter management key at a hidden prompt first");
+    expect((await run("register-ai-key", "--tenant", tenantId, "--instance", box3, "--hash", `sk-or-v1-${"a".repeat(64)}`, "--by", ADMIN)).code).not.toBe(0);
+    const removed = await run("unregister-ai-key", "--tenant", tenantId, "--instance", box3, "--by", ADMIN);
+    expect(removed.code, removed.err).toBe(0);
+    const retired = await admin.query("SELECT key_hash,stopped_at FROM company_os_retired_ai_keys WHERE instance_id=$1", [box3]);
+    expect(retired.rows).toEqual([{ key_hash: hash, stopped_at: null }]);
   });
 });

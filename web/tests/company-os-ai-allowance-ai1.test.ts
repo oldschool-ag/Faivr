@@ -7,7 +7,7 @@ const holder = vi.hoisted(() => ({ pool: null as unknown as import("pg").Pool })
 vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 
 import { addPackageToBundle, issueEnrolmentCode, upsertBundle } from "@/lib/companyOs/privateStore";
-import { addInvoiceLine, assignPlan, definePlan, endPlan, invoiceLines, markBox, setBundleKind, setPlanFunction, setVatRate } from "@/lib/companyOs/boxPlans.mjs";
+import { addInvoiceLine, assignPlan, definePlan, endPlan, invoiceLines, markBox, planList, setBundleKind, setPlanFunction, setVatRate } from "@/lib/companyOs/boxPlans.mjs";
 import { aiKeys, registerAiKey, syncAiLimit, topUpByBox, unregisterAiKey } from "@/lib/companyOs/aiAllowance.mjs";
 import { openRouterKeys } from "@/lib/companyOs/openrouterKeys.mjs";
 import { grantSubscriptionByOrder } from "@/lib/companyOs/subscriptionOrders.mjs";
@@ -38,7 +38,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   let tenantId: string;
   let remote: Map<string, Remote>;
   let calls: Array<{ method: string; url: string; body: unknown; authorization: string | null }>;
-  let openRouterDown: false | "500" | "unreachable";
+  let openRouterDown: false | "500" | "unreachable" | "patch";
 
   beforeEach(async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -58,6 +58,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ method, url: address, body, authorization: new Headers(init?.headers).get("authorization") });
       if (openRouterDown === "unreachable") throw new TypeError("fetch failed");
+      if (openRouterDown === "patch" && method === "PATCH") return new Response("{}", { status: 500 });
       if (openRouterDown === "500") return new Response(JSON.stringify({ error: { message: `bad key ${MANAGEMENT_KEY}` } }), { status: 500 });
       const key = remote.get(match[1]);
       if (!key) return new Response("{}", { status: 404 });
@@ -83,6 +84,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
@@ -275,7 +277,6 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
       expect(text).not.toContain("SENTINEL");
       expect(text).not.toContain(HASH);
     }
-    vi.restoreAllMocks();
   });
 
   it("refuses a top-up request that is not the box's own or not well formed", async () => {
@@ -396,6 +397,101 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     remote.delete(HASH);
     const answer = await topUp(2000);
     expect(answer).toEqual({ status: 404, body: { error: "openrouter_answered_404" } });
+  });
+
+  const cron = (authorization?: string) => aiAllowanceCron(new NextRequest("https://store.faivr.test/api/cron/ai-allowance", authorization ? { headers: { authorization } } : {}));
+  const keyRow = async () => (await holder.pool.query("SELECT limit_usd_cents FROM company_os_box_ai_keys WHERE instance_id=$1", [appliance.instanceId])).rows[0]?.limit_usd_cents ?? null;
+
+  it("tests review: a limit OpenRouter refuses in the sync is not recorded as set", async () => {
+    await assign();
+    await register();
+    openRouterDown = "patch";
+    await expect(sync()).rejects.toMatchObject({ code: "openrouter_answered_500" });
+    expect(await keyRow()).toBeNull();
+    expect((await recorded()).audit.map((row) => row.action)).not.toContain("ai_limit_set");
+  });
+
+  it("tests review: a key with the right amount but no monthly reset is set again", async () => {
+    await assign();
+    remote.set(HASH, { limit: 30, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN });
+    expect(await sync()).toMatchObject({ state: "set", limitUsdCents: 3000 });
+    expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: "monthly" });
+  });
+
+  it("tests review: define-plan lists the top-up amounts and cap, keeps them when left out, and refuses wrong ones", async () => {
+    expect((await planList(holder.pool)).find((row: { id: string }) => row.id === PLAN)).toMatchObject({ topUpChoicesChfCents: [2000, 5000, 10000], topUpCapChfCents: 20000, topUpUsdCentsPerChf: 80 });
+    const base = { id: PLAN, name: "Truchsess box", boxChf: "100", earlyBirdCustomers: 0, earlyBirdPercent: "0", earlyBirdNote: null, topUpUsdPerChf: "0.8", freeMonths: 0, pricesExcludeVat: true, includes: ["Setup in our office"], administrator: ADMIN };
+    await definePlan(holder.pool, base);
+    expect((await planList(holder.pool)).find((row: { id: string }) => row.id === PLAN)).toMatchObject({ topUpChoicesChfCents: [2000, 5000, 10000], topUpCapChfCents: 20000 });
+    for (const choices of ["0", "-20", "1,2,3,4,5,6,7", "abc"]) await expect(definePlan(holder.pool, { ...base, topUpChoicesChf: choices })).rejects.toBeTruthy();
+    await expect(definePlan(holder.pool, { ...base, topUpCapChf: "-1" })).rejects.toBeTruthy();
+    await definePlan(holder.pool, { ...base, topUpChoicesChf: "50,20,20", topUpCapChf: "150" });
+    expect((await planList(holder.pool)).find((row: { id: string }) => row.id === PLAN)).toMatchObject({ topUpChoicesChfCents: [2000, 5000], topUpCapChfCents: 15000 });
+  });
+
+  it("tests review: a box keeps the top-up rate it got with its plan (like its box price); amounts and cap follow the plan", async () => {
+    await assign();
+    await register();
+    await definePlan(holder.pool, { id: PLAN, name: "Truchsess box", boxChf: "100", earlyBirdCustomers: 0, earlyBirdPercent: "0", earlyBirdNote: null, topUpUsdPerChf: "1", topUpChoicesChf: "20", topUpCapChf: "40", freeMonths: 0, pricesExcludeVat: true, includes: ["Setup in our office"], administrator: ADMIN });
+    expect((await plan()).aiAllowance.topUp).toEqual({ month: "2026-12", leftChfCents: 4000, choices: [{ chfCents: 2000, usdCents: 1600, allowed: true }] });
+  });
+
+  it("tests review: the day's job refuses a wrong secret and any call when no secret is set", async () => {
+    await assign();
+    await register();
+    expect((await cron("Bearer not-the-secret")).status).toBe(401);
+    vi.stubEnv("CRON_SECRET", "");
+    expect((await cron("Bearer undefined")).status).toBe(401);
+    vi.stubEnv("CRON_SECRET", undefined);
+    expect(process.env.CRON_SECRET).toBeUndefined();
+    expect((await cron("Bearer undefined")).status).toBe(401);
+    expect((await cron("Bearer ")).status).toBe(401);
+    expect(remote.get(HASH)).toEqual({ limit: 5, limit_reset: null });
+  });
+
+  it("tests review: one box's failure never stops the others, and each state is counted", async () => {
+    await assign();
+    await register("brokenhash0123456789ab");
+    remote.delete("brokenhash0123456789ab");
+    const boxes: string[] = [];
+    for (const [label, hash] of [["good", "goodhash0123456789abcd"], ["marked", "markhash0123456789abcd"], ["no plan", "noplanhash0123456789ab"]]) {
+      const instanceId = randomUUID();
+      boxes.push(instanceId);
+      await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem',$3,now())", [tenantId, instanceId, label]);
+      if (label === "marked") await markBox(holder.pool, { tenantId, instanceId, as: "test", administrator: ADMIN });
+      if (label !== "no plan") await assign(instanceId);
+      await register(hash, instanceId);
+    }
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toEqual({ set: 1, unchanged: 0, stopped: 0, marked: 1, no_plan: 1, no_key: 0, retired: 0, failed: 1 });
+    expect(remote.get("goodhash0123456789abcd")).toEqual({ limit: 30, limit_reset: "monthly" });
+    expect(remote.get("markhash0123456789abcd")).toEqual({ limit: 5, limit_reset: null });
+  });
+
+  it("tests review: another month's plan answer offers no top-up; the key row keeps the limit after a top-up", async () => {
+    await assign();
+    await register();
+    await sync();
+    const january = (await (await storePlan(signedRequest(appliance, "GET", "/api/company-os/v1/store/plan?month=2027-01"))).json()) as { aiAllowance: Record<string, unknown> };
+    expect(january.aiAllowance).toMatchObject({ managed: true, topUp: null });
+    expect((await topUp(2000)).status).toBe(201);
+    expect(await keyRow()).toBe(3000 + 1600);
+    expect((await aiKeys(holder.pool))[0].limitUsdCents).toBe(4600);
+  });
+
+  it("tests review: registering refuses a revoked box; registering again clears the stored limit; a test box is not touched", async () => {
+    await assign();
+    await register();
+    await sync();
+    expect(await keyRow()).toBe(3000);
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN });
+    expect(await keyRow()).toBeNull();
+    const revoked = randomUUID();
+    await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at,revoked_at) VALUES($1,$2,'k','pem','gone',now(),now())", [tenantId, revoked]);
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: revoked, keyHash: "otherhash0123456789ab", administrator: ADMIN })).rejects.toMatchObject({ code: "box_not_enrolled" });
+    await markBox(holder.pool, { tenantId, instanceId: appliance.instanceId, as: "test", administrator: ADMIN });
+    expect(await sync()).toEqual({ state: "marked" });
+    expect((await topUp(2000)).body).toEqual({ error: "top_up_not_for_this_box" });
   });
 
   it("the migration is additive and safe, holds no amounts, and the code names no price", () => {
