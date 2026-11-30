@@ -546,6 +546,20 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(calls.filter((call) => call.method === "PATCH" && (call.body as { limit: number }).limit === 0)).toEqual([]);
   });
 
+  it("Codex P2 (round 3): a marked box's replaced key is never stopped by the day's job; it is stopped once the mark is gone", async () => {
+    await markBox(holder.pool, { tenantId, instanceId: appliance.instanceId, as: "old-school", administrator: ADMIN });
+    await assign();
+    await register();
+    await register("box1replacement0123456789");
+    calls = [];
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 0, marked: 2 });
+    expect(calls.filter((call) => call.method === "PATCH")).toEqual([]);
+    expect(remote.get(HASH)).toEqual({ limit: 5, limit_reset: null });
+    await markBox(holder.pool, { tenantId, instanceId: appliance.instanceId, as: "client", administrator: ADMIN });
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
+    expect(remote.get(HASH)).toEqual({ limit: 0, limit_reset: "monthly" });
+  });
+
   it("the migration is additive and safe, holds no amounts, and the code names no price", () => {
     const name = "20261204_ai1b_ai_allowance.sql";
     const sql = readFileSync(new URL(`../sql/migrations/${name}`, import.meta.url), "utf8");

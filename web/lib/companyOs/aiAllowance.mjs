@@ -221,6 +221,13 @@ export async function syncAllAiLimits(pool, input) {
         await client.query("COMMIT");
         continue;
       }
+      // Codex P2 (round 3): a marked box (test, Old School's own) is never touched, its old keys neither;
+      // the key stays on the list and is stopped once the mark is gone
+      if (await mark(client, String(still.rows[0].tenant_id), String(still.rows[0].instance_id))) {
+        await client.query("COMMIT");
+        counts.marked += 1;
+        continue;
+      }
       await input.openrouter.setMonthlyLimit(hash, 0);
       const now = input.now ?? new Date();
       await client.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [hash, now]);
