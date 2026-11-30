@@ -46,9 +46,21 @@ CREATE TABLE IF NOT EXISTS company_os_ai_audit (
   id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL,
   instance_id uuid NOT NULL,
-  action text NOT NULL CHECK (action IN ('ai_key_registered', 'ai_limit_set', 'ai_top_up')),
+  action text NOT NULL CHECK (action IN ('ai_key_registered', 'ai_key_unregistered', 'ai_limit_set', 'ai_key_stopped', 'ai_top_up')),
   actor text NOT NULL,
   detail jsonb NOT NULL DEFAULT '{}'::jsonb,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS company_os_ai_audit_box_idx ON company_os_ai_audit(tenant_id, instance_id, created_at);
+
+-- A key no longer registered for a box (replaced by a new key, or the box was re-enrolled): the day's
+-- sync sets its limit to 0 once, so it cannot spend Old School's credit again on the 1st of a month.
+-- Registering the same hash again (a re-enrolled box taking its key along) takes it off this list.
+CREATE TABLE IF NOT EXISTS company_os_retired_ai_keys (
+  key_hash text PRIMARY KEY,
+  tenant_id uuid NOT NULL,
+  instance_id uuid NOT NULL,
+  retired_by text NOT NULL,
+  retired_at timestamptz NOT NULL DEFAULT now(),
+  stopped_at timestamptz
+);

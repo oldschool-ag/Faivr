@@ -23,7 +23,8 @@ export class OpenRouterKeyError extends Error {
 
 /** @param {unknown} value */
 export function keyHash(value) {
-  if (typeof value !== "string" || !KEY_HASH.test(value)) throw new OpenRouterKeyError("ai_key_hash_invalid", 400);
+  // a key itself (sk-or-v1-..., or any sk-...) is never a hash: refused, so no key is stored or sent in a path
+  if (typeof value !== "string" || !KEY_HASH.test(value) || /^sk-/i.test(value)) throw new OpenRouterKeyError("ai_key_hash_invalid", 400);
   return value;
 }
 
@@ -39,9 +40,10 @@ export function openRouterKeys(options = {}) {
   /** @param {string} method @param {string} hash @param {unknown} [body] */
   async function call(method, hash, body) {
     if (!management) throw new OpenRouterKeyError("openrouter_management_key_missing", 503);
+    const path = encodeURIComponent(keyHash(hash));
     let response;
     try {
-      response = await fetcher(`${base}/keys/${encodeURIComponent(keyHash(hash))}`, {
+      response = await fetcher(`${base}/keys/${path}`, {
         method,
         headers: { Authorization: `Bearer ${management}`, "Content-Type": "application/json", Accept: "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body),

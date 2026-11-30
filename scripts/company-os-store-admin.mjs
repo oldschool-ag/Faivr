@@ -41,9 +41,10 @@
 //                     --early-bird-note "Early bird" --top-up-usd-per-chf 1 --free-months 0 --prices-exclude-vat yes
 //                     --includes "Setup in our office|..." [--currency chf] --by <admin>
 //                     [--top-up-choices-chf 20,50,100] [--top-up-cap-chf 200]
-//                     defines or changes a plan; boxes that already hold the plan keep the terms they got. The top-up
-//                     choices and cap (AI1) are what a box's administrator may buy inside the box each month without
-//                     Old School's yes; left out, a plan keeps what it has (a new plan offers none until they are set)
+//                     defines or changes a plan; boxes that already hold the plan keep the terms they got (the box
+//                     price, early bird and top-up rate). The top-up choices and cap (AI1) are what a box's administrator
+//                     may buy inside the box each month without Old School's yes; they apply to every box on the plan
+//                     at once. Left out, a plan keeps what it has (a new plan offers none until they are set)
 //   plan-function     --plan <plan> --bundle <workflow or agent> --granted yes|no --by <admin>
 //                     granted with the plan, by order, at its list price (the catalog entry's monthly price)
 //   mark-box          --tenant <uuid> --instance <uuid> --as test|old-school|client --by <admin> [--note "box 1"]
@@ -64,7 +65,12 @@
 //   AI1 AI allowance: a client box's OpenRouter key has a monthly limit in USD (its workflows' allowances plus the month's
 //   top-ups), which the store sets. Only the key's hash is ever registered, never the key.
 //   register-ai-key   --tenant <uuid> --instance <uuid> --hash <the key's hash from OpenRouter> --by <admin> [--label "box 3"]
-//   ai-keys           the registered keys: box, label, the limit the store last set and when (no key, no hash)
+//                     registering a new key for a box takes the old one off: the day's sync sets the old key to 0
+//   unregister-ai-key --tenant <uuid> --instance <uuid> --by <admin>
+//                     a re-enrolled or returned box: the key is stopped (limit 0) by the day's sync, unless it is
+//                     registered again first (for the re-enrolled box's new id)
+//   ai-keys           the registered keys: box, label, the limit the store last set and when (no key, no hash);
+//                     limit null: not set yet (the day's sync, or ai-limit-sync, sets it)
 //   ai-limit-sync     --tenant <uuid> --instance <uuid> --by <admin>
 //                     sets that box's key limit now (after an Old School top-up with add-invoice-line, for example); needs
 //                     OPENROUTER_MANAGEMENT_KEY typed at a hidden prompt. The store does this for every box once a day anyway
@@ -76,7 +82,7 @@ import { readFile } from "node:fs/promises";
 import pg from "../web/node_modules/pg/lib/index.js";
 import { assertFunctionLeadAvailable, latestVersionIsFunctionLead } from "./company-os-function-leads.mjs";
 import { endSubscriptionByAdmin, grantSubscriptionByOrder, orderSubscriptions } from "../web/lib/companyOs/subscriptionOrders.mjs";
-import { aiKeys, registerAiKey, syncAiLimit } from "../web/lib/companyOs/aiAllowance.mjs";
+import { aiKeys, registerAiKey, syncAiLimit, unregisterAiKey } from "../web/lib/companyOs/aiAllowance.mjs";
 import { openRouterKeys } from "../web/lib/companyOs/openrouterKeys.mjs";
 import { addInvoiceLine, assertCatalogPrices, assignPlan, definePlan, endPlan, invoiceCsv, invoiceLines, markBox, planList, setBundleKind, setPlanFunction, setVatRate } from "../web/lib/companyOs/boxPlans.mjs";
 
@@ -118,7 +124,7 @@ function enrolmentCode() {
 }
 
 if (!command || !process.env.DATABASE_URL) {
-  console.error("Usage: DATABASE_URL=... node scripts/company-os-store-admin.mjs enrol-publisher|create-bundle|set-price|add-package|remove-package|issue-code|list|grant-by-order|end-subscription|sell-by-order|orders|set-bundle-kind|define-plan|plan-function|mark-box|set-vat-rate|assign-plan|end-plan|add-invoice-line|invoice-csv|plans|register-ai-key|ai-keys|ai-limit-sync [options]");
+  console.error("Usage: DATABASE_URL=... node scripts/company-os-store-admin.mjs enrol-publisher|create-bundle|set-price|add-package|remove-package|issue-code|list|grant-by-order|end-subscription|sell-by-order|orders|set-bundle-kind|define-plan|plan-function|mark-box|set-vat-rate|assign-plan|end-plan|add-invoice-line|invoice-csv|plans|register-ai-key|unregister-ai-key|ai-keys|ai-limit-sync [options]");
   process.exit(2);
 }
 
@@ -263,6 +269,8 @@ try {
     console.log(JSON.stringify({ plans: await planList(client) }, null, 2));
   } else if (command === "register-ai-key") {
     console.log(JSON.stringify({ aiKey: await registerAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), keyHash: need("hash"), label: options.label ?? null, administrator: need("by") }) }));
+  } else if (command === "unregister-ai-key") {
+    console.log(JSON.stringify({ aiKey: await unregisterAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), administrator: need("by") }) }));
   } else if (command === "ai-keys") {
     console.log(JSON.stringify({ aiKeys: await aiKeys(client) }, null, 2));
   } else if (command === "ai-limit-sync") {

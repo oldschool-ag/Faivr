@@ -15,7 +15,7 @@
 //
 // Plain JavaScript on purpose: the admin command runs it with node and no build step.
 import { randomUUID } from "node:crypto";
-import { addInvoiceLine, centsList, currentMonth, invoiceLines, monthAllowanceUsdCents, parseMonth } from "./boxPlans.mjs";
+import { addInvoiceLine, centsList, currentMonth, daysWithin, invoiceLines, monthAllowanceUsdCents, parseMonth } from "./boxPlans.mjs";
 import { administrator, OrderError } from "./subscriptionOrders.mjs";
 import { keyHash } from "./openrouterKeys.mjs";
 
@@ -46,8 +46,15 @@ async function planInMonth(db, tenantId, instanceId, month) {
     "SELECT bp.id,bp.plan_id,bp.top_up_usd_cents_per_chf,bp.starts_at,bp.ends_at,p.top_up_choices_cents,p.top_up_cap_cents FROM company_os_box_plans bp JOIN company_os_plans p ON p.id=bp.plan_id WHERE bp.tenant_id=$1 AND bp.instance_id=$2 ORDER BY bp.starts_at,bp.created_at",
     [tenantId, instanceId],
   );
-  const running = held.rows.filter((row) => new Date(row.starts_at).getTime() < month.end.getTime() && (row.ends_at === null || new Date(row.ends_at).getTime() > month.start.getTime()));
+  // the same rule as the invoice line (addInvoiceLine): a plan runs in a month when it holds a whole day of it
+  const running = held.rows.filter((row) => daysWithin(month, row.starts_at, row.ends_at ?? null) > 0);
   return running.at(-1) ?? null;
+}
+
+/** Whether the box ever held a plan that started before now (so a month without one means its contract ended). */
+async function hadPlan(db, tenantId, instanceId, now) {
+  const held = await db.query("SELECT starts_at FROM company_os_box_plans WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
+  return held.rows.some((row) => new Date(row.starts_at).getTime() <= now.getTime());
 }
 
 /**
@@ -89,12 +96,40 @@ export async function registerAiKey(db, input) {
   const taken = await db.query("SELECT tenant_id,instance_id FROM company_os_box_ai_keys WHERE key_hash=$1", [hash]);
   if (taken.rowCount && (String(taken.rows[0].tenant_id) !== tenantId || String(taken.rows[0].instance_id) !== instanceId)) throw new OrderError("ai_key_registered_for_another_box", 409);
   const now = input.now ?? new Date();
+  const previous = await db.query("SELECT key_hash FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
+  if (previous.rowCount && previous.rows[0].key_hash !== hash) await retire(db, previous.rows[0].key_hash, tenantId, instanceId, admin, now);
+  // the same key registered again (a re-enrolled box taking it along) is no longer one to stop
+  await db.query("DELETE FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash]);
   await db.query(
     "INSERT INTO company_os_box_ai_keys(tenant_id,instance_id,key_hash,label,registered_by,registered_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(tenant_id,instance_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,label=EXCLUDED.label,registered_by=EXCLUDED.registered_by,registered_at=EXCLUDED.registered_at,limit_usd_cents=NULL,limit_set_at=NULL",
     [tenantId, instanceId, hash, label, admin, now],
   );
   await aiAudit(db, tenantId, instanceId, "ai_key_registered", admin, { label }, now);
   return { tenantId, instanceId, label };
+}
+
+async function retire(db, hash, tenantId, instanceId, admin, now) {
+  await db.query("INSERT INTO company_os_retired_ai_keys(key_hash,tenant_id,instance_id,retired_by,retired_at,stopped_at) VALUES($1,$2,$3,$4,$5,NULL) ON CONFLICT(key_hash) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,instance_id=EXCLUDED.instance_id,retired_by=EXCLUDED.retired_by,retired_at=EXCLUDED.retired_at,stopped_at=NULL",
+    [hash, tenantId, instanceId, admin, now]);
+}
+
+/**
+ * Takes a box's key off the store (a re-enrolled box, a box given back). The key is stopped (limit 0)
+ * by the day's sync, unless it is registered again first (for the box's new id).
+ * @param {Db} db
+ * @param {{ tenantId: unknown; instanceId: unknown; administrator: unknown; now?: Date }} input
+ */
+export async function unregisterAiKey(db, input) {
+  const tenantId = boxId(input.tenantId, "tenant");
+  const instanceId = boxId(input.instanceId, "instance");
+  const admin = administrator(input.administrator);
+  const now = input.now ?? new Date();
+  const key = await db.query("SELECT key_hash FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
+  if (!key.rowCount) throw new OrderError("ai_key_not_registered", 404);
+  await retire(db, key.rows[0].key_hash, tenantId, instanceId, admin, now);
+  await db.query("DELETE FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
+  await aiAudit(db, tenantId, instanceId, "ai_key_unregistered", admin, {}, now);
+  return { tenantId, instanceId, unregistered: true };
 }
 
 /** The registered keys with their last limit (never a key). @param {Db} db */
@@ -120,9 +155,9 @@ export async function syncAiLimit(db, input) {
   const allowance = await boxAllowance(db, { tenantId: input.tenantId, instanceId: input.instanceId, now });
   if (allowance.marked) return { state: "marked" };
   // A box with no plan this month: before its first plan (an office box being prepared) its key stays
-  // as Old School made it; after a plan the store set a limit for has ended, the key stops (limit 0),
+  // as Old School made it; after its plan ended, the key stops (limit 0),
   // so a box whose contract ended does not keep spending Old School's credit.
-  if (!allowance.hasPlan && key.rows[0].limit_usd_cents === null) return { state: "no_plan" };
+  if (!allowance.hasPlan && !(await hadPlan(db, input.tenantId, input.instanceId, now))) return { state: "no_plan" };
   const target = allowance.hasPlan ? allowance.usdCents : 0;
   const remote = await input.openrouter.get(key.rows[0].key_hash);
   const differs = remote.limitUsdCents !== target || remote.limitReset !== "monthly";
@@ -148,7 +183,7 @@ export async function syncAllAiLimits(pool, input) {
   } finally {
     client0.release();
   }
-  const counts = { set: 0, unchanged: 0, stopped: 0, marked: 0, no_plan: 0, no_key: 0, failed: 0 };
+  const counts = { set: 0, unchanged: 0, stopped: 0, marked: 0, no_plan: 0, no_key: 0, retired: 0, failed: 0 };
   for (const box of boxes) {
     const client = await pool.connect();
     try {
@@ -162,6 +197,24 @@ export async function syncAllAiLimits(pool, input) {
     } finally {
       client.release();
     }
+  }
+  // keys no longer registered: limit 0, once
+  const retiredClient = await pool.connect();
+  try {
+    const retired = (await retiredClient.query("SELECT key_hash,tenant_id,instance_id FROM company_os_retired_ai_keys WHERE stopped_at IS NULL")).rows;
+    for (const row of retired) {
+      try {
+        await input.openrouter.setMonthlyLimit(row.key_hash, 0);
+        const now = input.now ?? new Date();
+        await retiredClient.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [row.key_hash, now]);
+        await aiAudit(retiredClient, String(row.tenant_id), String(row.instance_id), "ai_key_stopped", input.actor ?? "store (daily sync)", {}, now);
+        counts.retired += 1;
+      } catch {
+        counts.failed += 1;
+      }
+    }
+  } finally {
+    retiredClient.release();
   }
   return counts;
 }
@@ -197,7 +250,8 @@ export async function topUpOffer(db, input) {
  */
 export async function topUpByBox(db, input) {
   const now = input.now ?? new Date();
-  const requestedBy = administrator(input.requestedBy);
+  // the box's own administrator, by the name the box gives: never read as Old School's administrator
+  const requestedBy = `in the box: ${administrator(input.requestedBy)}`.slice(0, 200);
   const amount = Number(input.amountChfCents);
   if (!Number.isSafeInteger(amount) || amount <= 0) throw new OrderError("top_up_amount_invalid", 400);
   // one top-up of a box at a time (the box's key row, the one syncAiLimit locks)
@@ -215,7 +269,20 @@ export async function topUpByBox(db, input) {
   // rolls back and the day's sync brings the limit back to the allowance.
   const before = await boxAllowance(db, { tenantId: input.tenantId, instanceId: input.instanceId, now });
   const target = before.usdCents + choice.usdCents;
-  await input.openrouter.setMonthlyLimit(key.rows[0].key_hash, target);
+  try {
+    // inside the guard: a timeout after OpenRouter took the limit is put back too
+    await input.openrouter.setMonthlyLimit(key.rows[0].key_hash, target);
+    return await recordTopUp(db, { ...input, now, requestedBy, amount, offer, choice, target });
+  } catch (error) {
+    // nothing was written: the key goes back to the allowance it had (the day's sync repairs it if this fails too)
+    await input.openrouter.setMonthlyLimit(key.rows[0].key_hash, before.usdCents).catch(() => {});
+    throw error;
+  }
+}
+
+/** The writes of a top-up OpenRouter took: the invoice line, the record, the key's limit, the audit line. */
+async function recordTopUp(db, { tenantId, instanceId, now, requestedBy, amount, offer, choice, target }) {
+  const input = { tenantId, instanceId };
   const line = await addInvoiceLine(db, { tenantId: input.tenantId, instanceId: input.instanceId, month: offer.month, kind: "ai-top-up",
     amountChf: (amount / 100).toFixed(2), administrator: requestedBy, description: "AI top-up (bought in the box)", now });
   const allowance = await boxAllowance(db, { tenantId: input.tenantId, instanceId: input.instanceId, now });

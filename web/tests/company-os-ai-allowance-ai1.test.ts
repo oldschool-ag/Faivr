@@ -8,7 +8,7 @@ vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 
 import { addPackageToBundle, issueEnrolmentCode, upsertBundle } from "@/lib/companyOs/privateStore";
 import { addInvoiceLine, assignPlan, definePlan, endPlan, invoiceLines, markBox, setBundleKind, setPlanFunction, setVatRate } from "@/lib/companyOs/boxPlans.mjs";
-import { aiKeys, registerAiKey, syncAiLimit } from "@/lib/companyOs/aiAllowance.mjs";
+import { aiKeys, registerAiKey, syncAiLimit, topUpByBox, unregisterAiKey } from "@/lib/companyOs/aiAllowance.mjs";
 import { openRouterKeys } from "@/lib/companyOs/openrouterKeys.mjs";
 import { grantSubscriptionByOrder } from "@/lib/companyOs/subscriptionOrders.mjs";
 import { enrol, storeAiTopUp, storePlan } from "@/app/api/company-os/v1/storeHandlers";
@@ -137,8 +137,8 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(HASH)).toEqual({ limit: 70, limit_reset: "monthly" });
     const { lines, topUps, audit } = await recorded();
     expect(lines).toEqual([{ kind: "ai_top_up", amount_cents: 5000, allowance_usd_cents: 4000 }]);
-    expect(topUps).toEqual([{ amount_cents: 5000, usd_cents: 4000, usd_cents_per_chf: 80, requested_by: "Anna Muster (administrator)", limit_usd_cents_after: 7000 }]);
-    expect(audit.at(-1)).toMatchObject({ action: "ai_top_up", actor: "Anna Muster (administrator)" });
+    expect(topUps).toEqual([{ amount_cents: 5000, usd_cents: 4000, usd_cents_per_chf: 80, requested_by: "in the box: Anna Muster (administrator)", limit_usd_cents_after: 7000 }]);
+    expect(audit.at(-1)).toMatchObject({ action: "ai_top_up", actor: "in the box: Anna Muster (administrator)" });
     // the December invoice carries it, with VAT, in the month it was bought
     const december = await invoiceLines(holder.pool, { month: "2026-12", tenantId, instanceId: appliance.instanceId });
     expect(december.filter((line) => line.line === "ai_top_up").map((line) => line.amountCents)).toEqual([5000]);
@@ -247,7 +247,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(unauthorized.status).toBe(401);
     const response = await aiAllowanceCron(new NextRequest("https://store.faivr.test/api/cron/ai-allowance", { headers: { authorization: `Bearer ${CRON}` } }));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ set: 1, unchanged: 0, stopped: 0, marked: 0, no_plan: 0, no_key: 0, failed: 0 });
+    expect(await response.json()).toEqual({ set: 1, unchanged: 0, stopped: 0, marked: 0, no_plan: 0, no_key: 0, retired: 0, failed: 0 });
     expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: "monthly" });
     openRouterDown = "500";
     await grantSubscriptionByOrder(holder.pool, { tenantId, instanceId: appliance.instanceId, bundleId: "product-management", startsOn: "2026-12-05", administrator: ADMIN, now: DECEMBER });
@@ -289,6 +289,113 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
       expect((await storeAiTopUp(signedRequest(appliance, "POST", "/api/company-os/v1/store/ai-top-up", bad, { idempotencyKey: bad.idempotencyKey as string }))).status).toBe(400);
     }
     expect((await recorded()).lines).toEqual([]);
+  });
+
+  it("security review: a name the database refuses never leaves the key's limit raised, and control characters are refused", async () => {
+    await assign();
+    await register();
+    await sync();
+    const nul = envelope(appliance, { amountChfCents: 10000, requestedBy: "x\u0000" });
+    expect((await storeAiTopUp(signedRequest(appliance, "POST", "/api/company-os/v1/store/ai-top-up", nul, { idempotencyKey: nul.idempotencyKey as string }))).status).toBe(400);
+    expect(remote.get(HASH)?.limit).toBe(30);
+    // any failure after OpenRouter took the new limit puts the old one back
+    const failing = { ...openRouterKeys(), setMonthlyLimit: openRouterKeys().setMonthlyLimit };
+    const client = { query: async (sql: string, values?: unknown[]) => {
+      if (/INSERT INTO company_os_invoice_items/.test(sql)) throw new Error("the database refused the line");
+      return holder.pool.query(sql, values);
+    } };
+    await expect(topUpByBox(client, { tenantId, instanceId: appliance.instanceId, amountChfCents: 10000, requestedBy: "Anna", openrouter: failing })).rejects.toThrow("the database refused the line");
+    expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: "monthly" });
+  });
+
+  it("security review: refuses a key in place of its hash, so no key is ever stored or sent in a path", async () => {
+    for (const key of [`sk-or-v1-${"a".repeat(64)}`, MANAGEMENT_KEY]) {
+      await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: key, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_hash_invalid" });
+    }
+    expect((await holder.pool.query("SELECT count(*)::int AS n FROM company_os_box_ai_keys")).rows[0].n).toBe(0);
+  });
+
+  it("security review: a top-up bought in the box is never recorded as Old School's administrator", async () => {
+    await assign();
+    await register();
+    expect((await topUp(2000)).status).toBe(201);
+    const line = (await holder.pool.query("SELECT created_by FROM company_os_invoice_items")).rows[0];
+    const audit = (await holder.pool.query("SELECT administrator FROM company_os_plan_audit WHERE action='invoice_line_added'")).rows[0];
+    const record = (await holder.pool.query("SELECT requested_by FROM company_os_ai_top_ups")).rows[0];
+    for (const who of [line.created_by, audit.administrator, record.requested_by]) expect(who).toBe("in the box: Anna Muster (administrator)");
+  });
+
+  it("review: a replaced key is stopped (limit 0) by the next sync, and the new one gets the allowance", async () => {
+    await assign();
+    await register();
+    await sync();
+    const NEW = "box1newhash0123456789ab";
+    await register(NEW);
+    const response = await aiAllowanceCron(new NextRequest("https://store.faivr.test/api/cron/ai-allowance", { headers: { authorization: `Bearer ${CRON}` } }));
+    expect(await response.json()).toMatchObject({ set: 1, retired: 1, failed: 0 });
+    expect(remote.get(HASH)).toEqual({ limit: 0, limit_reset: "monthly" });
+    expect(remote.get(NEW)).toEqual({ limit: 30, limit_reset: "monthly" });
+    // stopped once: the next day's run leaves it alone
+    calls = [];
+    await aiAllowanceCron(new NextRequest("https://store.faivr.test/api/cron/ai-allowance", { headers: { authorization: `Bearer ${CRON}` } }));
+    expect(calls.filter((call) => call.url.endsWith(HASH))).toEqual([]);
+  });
+
+  it("review: a re-enrolled box takes its key along: unregister, then register on the new box id (not stopped)", async () => {
+    await assign();
+    await register();
+    await sync();
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN });
+    expect(await aiKeys(holder.pool)).toEqual([]);
+    const reEnrolled = randomUUID();
+    await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k2','pem','box 1 again',now())", [tenantId, reEnrolled]);
+    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN });
+    const response = await aiAllowanceCron(new NextRequest("https://store.faivr.test/api/cron/ai-allowance", { headers: { authorization: `Bearer ${CRON}` } }));
+    expect(await response.json()).toMatchObject({ retired: 0 });
+    expect(remote.get(HASH)?.limit).not.toBe(0);
+    await expect(unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_not_registered" });
+  });
+
+  it("review: a plan that ends on the 1st at 14:00 runs no day in that month: no top-up offered, and the key stops", async () => {
+    const assigned = await assign();
+    await register();
+    await sync();
+    await endPlan(holder.pool, { boxPlanId: assigned.boxPlanId, graceDays: 0, administrator: ADMIN, reason: "contract ends", now: new Date("2027-01-01T14:00:00.000Z") });
+    vi.setSystemTime(new Date("2027-01-10T09:00:00.000Z"));
+    expect((await plan()).aiAllowance).toMatchObject({ managed: false, topUp: null });
+    expect((await topUp(2000)).body).toEqual({ error: "top_up_not_for_this_box" });
+    expect(await sync()).toMatchObject({ state: "stopped", limitUsdCents: 0 });
+    expect(remote.get(HASH)?.limit).toBe(0);
+  });
+
+  it("review: a key registered after the box's plan ended is stopped too (not left as Old School made it)", async () => {
+    const assigned = await assign();
+    await endPlan(holder.pool, { boxPlanId: assigned.boxPlanId, graceDays: 0, administrator: ADMIN, reason: "contract ends", now: new Date("2026-12-05T00:00:00.000Z") });
+    vi.setSystemTime(new Date("2027-01-10T09:00:00.000Z"));
+    await register();
+    expect(await sync()).toMatchObject({ state: "stopped", limitUsdCents: 0 });
+  });
+
+  it("review: a change of plan in the month keeps one allowance per workflow (USD 30, not 60)", async () => {
+    await definePlan(holder.pool, { id: "second", name: "Second", boxChf: "100", earlyBirdCustomers: 0, earlyBirdPercent: "0", earlyBirdNote: null, topUpUsdPerChf: "1", freeMonths: 0, pricesExcludeVat: true, includes: ["Support"], administrator: ADMIN });
+    await setPlanFunction(holder.pool, { planId: "second", bundleId: "customers", granted: true, administrator: ADMIN });
+    const first = await assign();
+    await endPlan(holder.pool, { boxPlanId: first.boxPlanId, graceDays: 0, administrator: ADMIN, reason: "change of plan", now: new Date("2026-12-15T00:00:00.000Z") });
+    await assignPlan(holder.pool, { tenantId, instanceId: appliance.instanceId, planId: "second", startsOn: "2026-12-15", administrator: ADMIN, now: new Date("2026-12-15T00:00:00.000Z") });
+    vi.setSystemTime(new Date("2026-12-20T09:00:00.000Z"));
+    await register();
+    expect(await sync()).toMatchObject({ state: "set", limitUsdCents: 3000 });
+  });
+
+  it("review: a bad hash is a bad hash (400), and a key OpenRouter no longer knows is not found (404), not 'unreachable'", async () => {
+    const keys = openRouterKeys();
+    await expect(keys.get("sk-or-v1-not-a-hash-at-all")).rejects.toMatchObject({ code: "ai_key_hash_invalid", status: 400 });
+    expect(calls).toEqual([]);
+    await assign();
+    await register();
+    remote.delete(HASH);
+    const answer = await topUp(2000);
+    expect(answer).toEqual({ status: 404, body: { error: "openrouter_answered_404" } });
   });
 
   it("the migration is additive and safe, holds no amounts, and the code names no price", () => {

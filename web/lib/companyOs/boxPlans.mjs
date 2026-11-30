@@ -69,7 +69,7 @@ function dayStart(value) {
 }
 
 /** Whole days of [start, stop) inside the month (stop null: open). */
-function daysWithin(month, start, stop) {
+export function daysWithin(month, start, stop) {
   const from = Math.max(dayStart(start), month.start.getTime());
   const to = Math.min(stop === null ? month.end.getTime() : dayStart(stop), month.end.getTime());
   return Math.max(0, Math.round((to - from) / DAY_MS));
@@ -489,8 +489,9 @@ function vatText(plan) {
  * line is billed for the days it ran when that is only part of the month (price x days / days in
  * the month, rounded to the cent); a workflow or agent on a plan follows the plan's days and stops
  * with it. Free months (if a plan has any) count from the month the plan starts and cover that
- * plan's lines. Workflows and top-ups carry the USD allowance they give (`allowanceUsdCents`, for
- * the box to enforce; never shown or printed). Subscriptions billed by a provider (Polar) are not
+ * plan's lines. Workflows and top-ups carry the USD allowance they give (`allowanceUsdCents` for their days;
+ * `monthAllowanceUsdCents` the whole month's, once per workflow copy, which the box enforces; both
+ * never shown or printed). Subscriptions billed by a provider (Polar) are not
  * here. A box an administrator marked (test, Old School's own) is listed with `invoiced: false`.
  *
  * @param {{ query: Function }} client
@@ -573,6 +574,7 @@ export async function invoiceLines(client, input) {
     // the days its plan ran, and the days after its plan ended (not billed: the plan's end ends what
     // rides on it); workflows first, then agents, each by name
     const segments = [];
+    const allowanceGiven = new Set();
     const ordered = [...box.subscriptions].sort((a, b) => (a.kind === "workflow" ? 0 : 1) - (b.kind === "workflow" ? 0 : 1) || String(a.billing_description).localeCompare(String(b.billing_description)) || a.start - b.start || String(a.id).localeCompare(String(b.id)));
     for (const row of ordered) {
       const linked = row.box_plan_id ? anyPlanById.get(row.box_plan_id) : null;
@@ -584,9 +586,12 @@ export async function invoiceLines(client, input) {
       const offPlan = linked ? daysWithin(month, row.start, offTo) : row.days;
       const allowance = row.kind === "agent" ? 0 : Number(row.allowance_usd_cents ?? 0);
       // AI1 (supervisor, 30 Nov: Q3): the box's AI allowance is the workflow's whole monthly allowance in
-      // any month it runs, also the first; the invoice still counts the days. Once per subscription.
-      let fullAllowance = row.kind === "workflow" ? allowance : 0;
-      const allowanceOnce = () => { const value = fullAllowance; fullAllowance = 0; return value; };
+      // any month it runs, also the first; the invoice still counts the days.
+      // Once per workflow copy in the month: a change of plan or an end and a new grant of the same
+      // workflow in one month gives its allowance once (review, 30 Nov).
+      const copy = `${row.bundle_id}/${row.copy_number ?? 1}`;
+      let fullAllowance = row.kind === "workflow" && !allowanceGiven.has(copy) ? allowance : 0;
+      const allowanceOnce = () => { const value = fullAllowance; fullAllowance = 0; if (value > 0) allowanceGiven.add(copy); return value; };
       if (onPlan > 0) {
         const free = freeNoteOf.get(plan.id);
         const price = free ? 0 : forDays(Number(row.invoice_monthly_cents ?? row.monthly_price_cents), onPlan, total);
@@ -678,7 +683,7 @@ export function invoiceCsv(lines, options = {}) {
 /**
  * What the box shows on its Plan and costs page: its plan's terms and the month's lines (the same
  * ones Old School invoices), and the AI allowance the box enforces this month: the USD allowance of
- * its workflows for their days plus top-ups. Amounts the box shows are in CHF; the USD allowance is
+ * its workflows (each whole, every month it runs) plus top-ups. Amounts the box shows are in CHF; the USD allowance is
  * for enforcing only (the box pauses AI work when it is used up) and is never shown.
  */
 export async function boxPlanView(client, input) {

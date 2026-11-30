@@ -48,7 +48,7 @@ function failure(error: unknown) {
   if (error instanceof BillingProviderError) return json({ error: error.message }, error.status);
   if (error instanceof OrderError) return json({ error: error.code }, error.status);
   // AI1: OpenRouter's answer in a code only (never the management key, never OpenRouter's text)
-  if (error instanceof OpenRouterKeyError) return json({ error: error.code }, error.status >= 500 ? error.status : 502);
+  if (error instanceof OpenRouterKeyError) return json({ error: error.code }, [400, 404, 502, 503].includes(error.status) ? error.status : 502);
   const message = error instanceof Error ? error.message : "internal_error";
   const status = message.includes("not_configured") ? 503 : message.includes("not_found") ? 404 : message.includes("mismatch") || message.includes("reused") ? 409 : 502;
   return json({ error: message }, status);
@@ -246,7 +246,8 @@ export async function storeSubscriptionCancel(req: NextRequest) {
  * hardware, early bird, what it includes, its workflows, VAT basis) and the month's lines: the box,
  * each workflow and single agent at its price, the early-bird discount, one-time lines, net, VAT
  * and total, all in CHF. `aiAllowance` is what the box enforces this month (USD, never shown) and
- * the top-ups bought (CHF). The same lines Old School invoices from (store admin `invoice-csv`), so
+ * the top-ups bought (CHF); AI1: `managed` (the store holds the box's key limit) and `topUp` (the
+ * amounts the box's administrator may buy this month, each with the USD it buys at the plan's rate). The same lines Old School invoices from (store admin `invoice-csv`), so
  * the box's Plan and costs page and the invoice agree.
  */
 export async function storePlan(req: NextRequest) {
