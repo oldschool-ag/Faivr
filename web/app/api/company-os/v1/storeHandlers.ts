@@ -277,7 +277,8 @@ export async function storeAiTopUp(req: NextRequest) {
   try {
     return json(
       await idempotent(auth.principal.tenantId, auth.principal.idempotencyKey, "store.ai.top_up", auth.bodyHash, () =>
-        topUpForAppliance({ tenantId: auth.principal.tenantId, instanceId: auth.principal.instanceId, amountChfCents: parsed.data.amountChfCents, requestedBy: parsed.data.requestedBy }),
+        topUpForAppliance({ tenantId: auth.principal.tenantId, instanceId: auth.principal.instanceId, amountChfCents: parsed.data.amountChfCents, requestedBy: parsed.data.requestedBy },
+          { idempotencyKey: auth.principal.idempotencyKey, operation: "store.ai.top_up" }),
       ),
       201,
     );

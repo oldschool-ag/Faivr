@@ -494,6 +494,58 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect((await topUp(2000)).body).toEqual({ error: "top_up_not_for_this_box" });
   });
 
+  it("Codex P1: when the request's 'done' note fails after the purchase, the same request again returns the first answer and buys nothing", async () => {
+    await assign();
+    await register();
+    await sync();
+    const original = holder.pool.query.bind(holder.pool);
+    let failed = false;
+    const spy = vi.spyOn(holder.pool, "query").mockImplementation(((sql: unknown, values?: unknown) => {
+      // only the note idempotent() writes after the purchase (the purchase's own note says status='processing')
+      if (!failed && typeof sql === "string" && sql.startsWith("UPDATE company_os_idempotency SET status='completed'") && !sql.includes("status='processing'")) {
+        failed = true;
+        return Promise.reject(new Error("connection lost"));
+      }
+      return original(sql as string, values as unknown[]);
+    }) as typeof holder.pool.query);
+    const key = "ai-top-up-p1";
+    const first = await topUp(2000, key);
+    spy.mockRestore();
+    expect(failed).toBe(true);
+    expect(first.status).not.toBe(201);
+    const again = await topUp(2000, key);
+    expect(again).toEqual({ status: 201, body: { month: "2026-12", amountChfCents: 2000, usdCents: 1600, allowanceUsdCents: 4600 } });
+    expect((await recorded()).topUps).toHaveLength(1);
+    expect((await recorded()).lines).toHaveLength(1);
+  });
+
+  it("Codex P2: a key registered again while the day's job holds the stale list of retired keys is not stopped", async () => {
+    await assign();
+    await register();
+    await sync();
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN });
+    const original = holder.pool.connect.bind(holder.pool);
+    let raced = false;
+    vi.spyOn(holder.pool, "connect").mockImplementation((async () => {
+      const client = await original();
+      const query = client.query.bind(client);
+      client.query = (async (sql: string, values?: unknown[]) => {
+        const result = await query(sql, values);
+        if (!raced && /FROM company_os_retired_ai_keys WHERE stopped_at IS NULL/.test(sql)) {
+          raced = true;
+          await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN });
+        }
+        return result;
+      }) as typeof client.query;
+      return client;
+    }) as typeof holder.pool.connect);
+    calls = [];
+    const counts = await (await cron(`Bearer ${CRON}`)).json();
+    expect(raced).toBe(true);
+    expect(counts).toMatchObject({ retired: 0 });
+    expect(calls.filter((call) => call.method === "PATCH" && (call.body as { limit: number }).limit === 0)).toEqual([]);
+  });
+
   it("the migration is additive and safe, holds no amounts, and the code names no price", () => {
     const name = "20261204_ai1b_ai_allowance.sql";
     const sql = readFileSync(new URL(`../sql/migrations/${name}`, import.meta.url), "utf8");

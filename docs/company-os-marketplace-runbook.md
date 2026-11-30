@@ -334,13 +334,13 @@ A client box's AI use is paid by Old School through the box's own OpenRouter key
 - **Rate, amounts and cap.** The top-up rate is the plan's, kept per box from the day it got the plan, like the box price (CEO decision: CHF 1 buys USD 1). The amounts and the cap are the plan's as it is now, for every box on it.
 - **What is stored.** The key's hash (OpenRouter's id for the key), never the key. The limit the store last set, each top-up (CHF, USD, rate, who, when, the limit after) and an audit line for each registration, limit change and top-up.
 
-Set it up once (the CEO, from the `web` folder, with the database address typed at a hidden prompt as for every store command):
+Set it up once (the CEO, from the faivr folder, the one that holds `scripts` and `web`, with the database address typed at a hidden prompt as for every store command):
 
 1. In Vercel, Project, Settings, Environment Variables: add `OPENROUTER_MANAGEMENT_KEY` (Production), the management key from openrouter.ai, Settings, Management keys. Type it there only. Redeploy.
 2. The plan's top-up amounts and cap (the CEO's answers of 30 Nov: CHF 20, 50 or 100, at most CHF 200 per box and month; CHF 1 buys USD 1), in one `define-plan` with all its other values as before:
 
 ```
-node scripts/company-os-store-admin.mjs define-plan --id truchsess ... --top-up-usd-per-chf 1 --top-up-choices-chf 20,50,100 --top-up-cap-chf 200 --by "<your name>"
+node scripts/company-os-store-admin.mjs define-plan --id truchsess --name "Truchsess box" --box-chf 100 --early-bird-customers 50 --early-bird-percent 50 --early-bird-note "Early bird" --top-up-usd-per-chf 1 --top-up-choices-chf 20,50,100 --top-up-cap-chf 200 --free-months 0 --prices-exclude-vat yes --includes "Setup in our office|Updates of agents, system and AI|Safety copies|Support|2 years warranty on the box" --by "<your name>"
 ```
 
 3. For each client box, after its key is made (`openrouter_appliance_keys.py create` prints "key hash ..."), register the hash and check:

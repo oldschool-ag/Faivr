@@ -198,23 +198,37 @@ export async function syncAllAiLimits(pool, input) {
       client.release();
     }
   }
-  // keys no longer registered: limit 0, once
-  const retiredClient = await pool.connect();
+  // keys no longer registered: limit 0, once. Each one is checked again under its row lock in its own
+  // transaction (Codex P2): a key registered again meanwhile has left the list and is not stopped;
+  // registering it again waits for a stop that is under way.
+  const listClient = await pool.connect();
+  let retired;
   try {
-    const retired = (await retiredClient.query("SELECT key_hash,tenant_id,instance_id FROM company_os_retired_ai_keys WHERE stopped_at IS NULL")).rows;
-    for (const row of retired) {
-      try {
-        await input.openrouter.setMonthlyLimit(row.key_hash, 0);
-        const now = input.now ?? new Date();
-        await retiredClient.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [row.key_hash, now]);
-        await aiAudit(retiredClient, String(row.tenant_id), String(row.instance_id), "ai_key_stopped", input.actor ?? "store (daily sync)", {}, now);
-        counts.retired += 1;
-      } catch {
-        counts.failed += 1;
-      }
-    }
+    retired = (await listClient.query("SELECT key_hash FROM company_os_retired_ai_keys WHERE stopped_at IS NULL")).rows;
   } finally {
-    retiredClient.release();
+    listClient.release();
+  }
+  for (const { key_hash: hash } of retired) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const still = await client.query("SELECT tenant_id,instance_id FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
+      if (!still.rowCount) {
+        await client.query("COMMIT");
+        continue;
+      }
+      await input.openrouter.setMonthlyLimit(hash, 0);
+      const now = input.now ?? new Date();
+      await client.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [hash, now]);
+      await aiAudit(client, String(still.rows[0].tenant_id), String(still.rows[0].instance_id), "ai_key_stopped", input.actor ?? "store (daily sync)", {}, now);
+      await client.query("COMMIT");
+      counts.retired += 1;
+    } catch {
+      await client.query("ROLLBACK").catch(() => {});
+      counts.failed += 1;
+    } finally {
+      client.release();
+    }
   }
   return counts;
 }

@@ -444,11 +444,17 @@ export async function boxPlanForAppliance(tenantId: string, instanceId: string, 
  * AI1: a top-up a box's administrator bought inside the box: the invoice line, the record and the
  * key's new limit at OpenRouter, in one transaction (a refused limit leaves nothing recorded).
  */
-export async function topUpForAppliance(input: { tenantId: string; instanceId: string; amountChfCents: number; requestedBy: string; now?: Date }) {
+export async function topUpForAppliance(input: { tenantId: string; instanceId: string; amountChfCents: number; requestedBy: string; now?: Date }, request?: { idempotencyKey: string; operation: string }) {
   const client = await getPgPool().connect();
   try {
     await client.query("BEGIN");
     const result = await topUpByBox(client, { ...input, openrouter: openRouterKeys() });
+    // Codex P1: the request's answer is stored with the purchase, in the same transaction, so a retry
+    // of a committed top-up is answered from it and never buys again (idempotent() finds it completed)
+    if (request) await client.query(
+      "UPDATE company_os_idempotency SET status='completed',response_body=$4,completed_at=now() WHERE tenant_id=$1 AND idempotency_key=$2 AND operation=$3 AND status='processing'",
+      [input.tenantId, request.idempotencyKey, request.operation, JSON.stringify(result)],
+    );
     await client.query("COMMIT");
     return result;
   } catch (error) {
