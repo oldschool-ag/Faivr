@@ -9,7 +9,7 @@ import { GET as latestRelease } from "@/app/api/company-os/v1/releases/latest/ro
 import { enrol } from "@/app/api/company-os/v1/storeHandlers";
 import { issueEnrolmentCode } from "@/lib/companyOs/privateStore";
 import { releaseForBox, resetTruchsessReleaseCacheForTests } from "@/lib/companyOs/truchsessReleases";
-import { holdNormalRing, releaseNow, ringOf, setRing, WAITING_HELD, WAITING_SOON, WAITING_UNDATED } from "@/lib/companyOs/releaseRings.mjs";
+import { holdNormalRing, promoteNormalRing, releaseNow, ringOf, setRing, WAITING_HELD, WAITING_SOON, WAITING_UNDATED } from "@/lib/companyOs/releaseRings.mjs";
 import { runReleaseAdmin } from "../scripts/store-release-admin.mjs";
 import { createStoreDb, ed25519Pair, signedRequest, type Appliance } from "./helpers/companyOsStoreDb";
 
@@ -134,6 +134,24 @@ describe("UR1 update rings: the store decides which release each box gets", () =
     expect([dated.tag, dated.waiting?.after]).toEqual([TESTED, at(55).toISOString()]);
     await runs(box2, at(55.5));
     expect((await ask(client, at(56))).tag).toBe(NEWEST);
+  });
+
+  it("never promotes a release box 2 reports a problem with while the store asks GitHub for its date (Codex P1)", async () => {
+    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
+    await runs(box2, T0);
+    await runs(box2, at(24.5));
+    const published: Record<string, number> = { [TESTED]: Date.parse("2026-11-28T10:00:00Z"), [NEWEST]: Date.parse("2026-11-30T10:00:00Z") };
+    let reported = false;
+    const state = await promoteNormalRing(holder.pool, {
+      now: at(25),
+      publishedAt: async (tag: string) => {
+        // box 2's problem report lands while the store waits for GitHub
+        if (!reported) { reported = true; await ask(box2, at(25), `&running=${TESTED}&problem=${NEWEST}`); }
+        return published[tag] ?? null;
+      },
+    });
+    expect(state.tag).toBe(TESTED);
+    expect((await audit()).map(row => row.action)).not.toContain("promoted");
   });
 
   it("never moves the normal ring to a release that is not published, even its first one", async () => {

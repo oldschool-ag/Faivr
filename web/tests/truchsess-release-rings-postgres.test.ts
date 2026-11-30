@@ -109,4 +109,34 @@ describe.skipIf(!url)("UR1 update rings on Postgres", () => {
     const overview = await ringsOverview(admin, { now: at(25) });
     expect([overview.testRing?.label, overview.testRing?.runs[0]?.tag, overview.testRing?.runs[0]?.hoursRun, overview.normalRing.tag]).toEqual(["box 2", NEWER, 24, NEWER]);
   });
+  it("does not promote a release box 2 reports a problem with while the promotion waits for GitHub (Codex P1)", async () => {
+    const PROBLEM = "truchsess-iso-20261129-ddddddd";
+    await releaseNow(admin, { tag: OLDER, administrator: "the CEO", unreported: true, now: T0 });
+    await recordReleaseReport(admin, { tenantId, instanceId: box2, running: PROBLEM, problem: null, now: at(1) });
+    await recordReleaseReport(admin, { tenantId, instanceId: box2, running: PROBLEM, problem: null, now: at(25.5) });
+    const [promoter, reporter] = [await connect(), await connect()];
+    try {
+      await promoter.query("BEGIN");
+      let once = false;
+      const state = await promoteNormalRing(promoter, {
+        now: at(26),
+        publishedAt: async tag => {
+          if (!once) {
+            once = true;
+            // box 2's report commits on its own connection while the promotion waits for GitHub
+            await reporter.query("BEGIN");
+            await recordReleaseReport(reporter, { tenantId, instanceId: box2, running: OLDER, problem: PROBLEM, now: at(26) });
+            await reporter.query("COMMIT");
+          }
+          return tag === PROBLEM ? Date.parse("2026-11-29T10:00:00Z") : Date.parse("2026-11-28T10:00:00Z");
+        },
+      });
+      await promoter.query("COMMIT");
+      expect(state.tag).toBe(OLDER);
+    } finally {
+      await promoter.end();
+      await reporter.end();
+    }
+    expect((await admin.query("SELECT tag FROM company_os_release_ring_state WHERE ring='normal'")).rows).toEqual([{ tag: OLDER }]);
+  });
 });

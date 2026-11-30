@@ -200,6 +200,13 @@ export async function promoteNormalRing(db, input) {
     const currentAt = await input.publishedAt(state.tag);
     if (currentAt !== null && candidateAt <= currentAt) return state;
   }
+  // Codex P1: a problem report may have landed while the store asked GitHub. Take the test box's lock
+  // (the one recordReleaseReport takes), held to the caller's commit, and ask again under it.
+  const box = await testBox(db);
+  if (!box) return normalRing(db);
+  await db.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [box.tenant_id, box.instance_id]);
+  const [still] = await qualifiedTestRuns(db);
+  if (!still || still.tag !== candidate.tag) return normalRing(db);
   const moved = await db.query(
     "UPDATE company_os_release_ring_state SET tag=$1,set_at=$2,set_by='store' WHERE ring='normal' AND held=false AND coalesce(tag,'')=$3 RETURNING tag",
     [candidate.tag, input.now, state.tag ?? ""],
