@@ -116,21 +116,18 @@ describe.skipIf(!url)("UR1 update rings on Postgres", () => {
     await recordReleaseReport(admin, { tenantId, instanceId: box2, running: PROBLEM, problem: null, now: at(25.5) });
     const [promoter, reporter] = [await connect(), await connect()];
     try {
+      // box 2's problem report is written but not yet committed (it holds box 2's lock) when the promotion rechecks:
+      // only the lock makes the promotion wait for it and see it
+      await reporter.query("BEGIN");
+      await recordReleaseReport(reporter, { tenantId, instanceId: box2, running: OLDER, problem: PROBLEM, now: at(26) });
       await promoter.query("BEGIN");
-      let once = false;
-      const state = await promoteNormalRing(promoter, {
+      const promotion = promoteNormalRing(promoter, {
         now: at(26),
-        publishedAt: async tag => {
-          if (!once) {
-            once = true;
-            // box 2's report commits on its own connection while the promotion waits for GitHub
-            await reporter.query("BEGIN");
-            await recordReleaseReport(reporter, { tenantId, instanceId: box2, running: OLDER, problem: PROBLEM, now: at(26) });
-            await reporter.query("COMMIT");
-          }
-          return tag === PROBLEM ? Date.parse("2026-11-29T10:00:00Z") : Date.parse("2026-11-28T10:00:00Z");
-        },
+        publishedAt: async tag => (tag === PROBLEM ? Date.parse("2026-11-29T10:00:00Z") : Date.parse("2026-11-28T10:00:00Z")),
       });
+      await new Promise(resolve => setTimeout(resolve, 300));
+      await reporter.query("COMMIT");
+      const state = await promotion;
       await promoter.query("COMMIT");
       expect(state.tag).toBe(OLDER);
     } finally {
