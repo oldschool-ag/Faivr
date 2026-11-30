@@ -40,7 +40,10 @@
 //   define-plan       --id truchsess --name "Truchsess box" --box-chf 100 --early-bird-customers 50 --early-bird-percent 50
 //                     --early-bird-note "Early bird" --top-up-usd-per-chf 1 --free-months 0 --prices-exclude-vat yes
 //                     --includes "Setup in our office|..." [--currency chf] --by <admin>
-//                     defines or changes a plan; boxes that already hold the plan keep the terms they got
+//                     [--top-up-choices-chf 20,50,100] [--top-up-cap-chf 200]
+//                     defines or changes a plan; boxes that already hold the plan keep the terms they got. The top-up
+//                     choices and cap (AI1) are what a box's administrator may buy inside the box each month without
+//                     Old School's yes; left out, a plan keeps what it has (a new plan offers none until they are set)
 //   plan-function     --plan <plan> --bundle <workflow or agent> --granted yes|no --by <admin>
 //                     granted with the plan, by order, at its list price (the catalog entry's monthly price)
 //   mark-box          --tenant <uuid> --instance <uuid> --as test|old-school|client --by <admin> [--note "box 1"]
@@ -58,6 +61,14 @@
 //                     per box what to invoice for the month (plan, workflows, add-ons, one-time lines, net, VAT, total), as CSV
 //   plans             the plans, their workflows, price steps, paying customers so far and what the next one pays
 //
+//   AI1 AI allowance: a client box's OpenRouter key has a monthly limit in USD (its workflows' allowances plus the month's
+//   top-ups), which the store sets. Only the key's hash is ever registered, never the key.
+//   register-ai-key   --tenant <uuid> --instance <uuid> --hash <the key's hash from OpenRouter> --by <admin> [--label "box 3"]
+//   ai-keys           the registered keys: box, label, the limit the store last set and when (no key, no hash)
+//   ai-limit-sync     --tenant <uuid> --instance <uuid> --by <admin>
+//                     sets that box's key limit now (after an Old School top-up with add-invoice-line, for example); needs
+//                     OPENROUTER_MANAGEMENT_KEY typed at a hidden prompt. The store does this for every box once a day anyway
+//
 // Nothing here touches Polar or Stripe: the CEO creates the product (Polar, sandbox first) or the price (Stripe) in the provider's dashboard
 // and pastes its id. Nothing here touches the chain.
 import { createHash, createPublicKey, randomInt, randomUUID } from "node:crypto";
@@ -65,6 +76,8 @@ import { readFile } from "node:fs/promises";
 import pg from "../web/node_modules/pg/lib/index.js";
 import { assertFunctionLeadAvailable, latestVersionIsFunctionLead } from "./company-os-function-leads.mjs";
 import { endSubscriptionByAdmin, grantSubscriptionByOrder, orderSubscriptions } from "../web/lib/companyOs/subscriptionOrders.mjs";
+import { aiKeys, registerAiKey, syncAiLimit } from "../web/lib/companyOs/aiAllowance.mjs";
+import { openRouterKeys } from "../web/lib/companyOs/openrouterKeys.mjs";
 import { addInvoiceLine, assertCatalogPrices, assignPlan, definePlan, endPlan, invoiceCsv, invoiceLines, markBox, planList, setBundleKind, setPlanFunction, setVatRate } from "../web/lib/companyOs/boxPlans.mjs";
 
 const [command, ...rest] = process.argv.slice(2);
@@ -105,7 +118,7 @@ function enrolmentCode() {
 }
 
 if (!command || !process.env.DATABASE_URL) {
-  console.error("Usage: DATABASE_URL=... node scripts/company-os-store-admin.mjs enrol-publisher|create-bundle|set-price|add-package|remove-package|issue-code|list|grant-by-order|end-subscription|sell-by-order|orders|set-bundle-kind|define-plan|plan-function|mark-box|set-vat-rate|assign-plan|end-plan|add-invoice-line|invoice-csv|plans [options]");
+  console.error("Usage: DATABASE_URL=... node scripts/company-os-store-admin.mjs enrol-publisher|create-bundle|set-price|add-package|remove-package|issue-code|list|grant-by-order|end-subscription|sell-by-order|orders|set-bundle-kind|define-plan|plan-function|mark-box|set-vat-rate|assign-plan|end-plan|add-invoice-line|invoice-csv|plans|register-ai-key|ai-keys|ai-limit-sync [options]");
   process.exit(2);
 }
 
@@ -225,7 +238,7 @@ try {
     const plan = await definePlan(client, {
       id: need("id"), name: need("name"), boxChf: need("box-chf"), currency: options.currency ?? "chf", pricesExcludeVat: yesNo("prices-exclude-vat"),
       earlyBirdCustomers: Number.parseInt(need("early-bird-customers"), 10), earlyBirdPercent: need("early-bird-percent"), earlyBirdNote: options["early-bird-note"] ?? null,
-      topUpUsdPerChf: need("top-up-usd-per-chf"), freeMonths: Number.parseInt(need("free-months"), 10), includes: need("includes").split("|"), administrator: need("by"),
+      topUpUsdPerChf: need("top-up-usd-per-chf"), topUpChoicesChf: options["top-up-choices-chf"] ?? null, topUpCapChf: options["top-up-cap-chf"] ?? null, freeMonths: Number.parseInt(need("free-months"), 10), includes: need("includes").split("|"), administrator: need("by"),
     });
     console.log(JSON.stringify({ plan }));
   } else if (command === "plan-function") {
@@ -248,6 +261,14 @@ try {
     process.stdout.write(invoiceCsv(await invoiceLines(client, { month: need("month"), tenantId: options.tenant ?? null, instanceId: options.instance ?? null }), { includeNotInvoiced: options["include-not-invoiced"] === "true" }));
   } else if (command === "plans") {
     console.log(JSON.stringify({ plans: await planList(client) }, null, 2));
+  } else if (command === "register-ai-key") {
+    console.log(JSON.stringify({ aiKey: await registerAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), keyHash: need("hash"), label: options.label ?? null, administrator: need("by") }) }));
+  } else if (command === "ai-keys") {
+    console.log(JSON.stringify({ aiKeys: await aiKeys(client) }, null, 2));
+  } else if (command === "ai-limit-sync") {
+    const openrouter = openRouterKeys();
+    if (!openrouter.configured) throw new Error("type the OpenRouter management key at a hidden prompt first (see the runbook)");
+    console.log(JSON.stringify({ aiLimit: await syncAiLimit(client, { tenantId: need("tenant"), instanceId: need("instance"), actor: need("by"), openrouter }) }));
   } else {
     throw new Error(`unknown command ${command}`);
   }

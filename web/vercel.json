@@ -3,7 +3,8 @@
   "outputDirectory": ".next",
   "framework": "nextjs",
   "crons": [
-    { "path": "/api/cron/reconcile-checkouts", "schedule": "*/15 * * * *" }
+    { "path": "/api/cron/reconcile-checkouts", "schedule": "*/15 * * * *" },
+    { "path": "/api/cron/ai-allowance", "schedule": "17 0 * * *" }
   ],
   "installCommand": "npm ci --include=dev",
   "git": {

@@ -322,11 +322,42 @@ node scripts/company-os-store-admin.mjs invoice-csv --month 2026-12 > invoices-2
 
 **Until ST2: no agent twice, and order only.** Never grant a function whose agent is already on the box in another function (Company mail on a box with Customers puts Penn on it twice and bills him twice; the store does not refuse it until ST2). And every function stays sold by order, no checkout, on client boxes until Polar goes live: `sell-by-order --id <function> --by-order yes` for each function in `list`. The Product workflow (Alden with Bob and Otto) comes with ST2; until then a client box gets Customers, Developer and single agents only.
 
-**Office prep: the box's AI budget by hand.** Until the box reads `aiAllowance` from the store (box task ST1d, Plan and costs), the box does not know its allowance. For each box, set its AI budget by hand to the store's allowance for that box: USD 30 for each workflow it holds, plus the USD of the month's top-ups (`add-invoice-line` prints them as `allowanceUsdCents`). Two places:
-1. The box's OpenRouter key: its limit in USD is the hard stop. Set it on openrouter.ai under Keys (the key labelled `appliance-...`), or with `services/workflow-spine/scripts/openrouter_appliance_keys.py set-limit --appliance <box id> --limit-usd <amount>` in the truchsess repository for a key made with that script. The key from activation has no monthly reset: raise its limit by the month's allowance at the start of each month.
-2. The box's Budget panel (Administration tab, "Managed by Old School"): the monthly limit, the same amount in CHF at the contract rate, within the key's limit.
+**Office prep: the box's AI budget.** Once a box's OpenRouter key is registered with the store (AI1, below), the store sets the key's limit itself; do not change that key's limit on openrouter.ai any more (the day's sync puts it back). Until the box reads `aiAllowance` from the store (box task AI1c), also set the box's Budget panel by hand (Administration tab, "Managed by Old School"): the monthly limit, the same amount in CHF at the contract rate, within the key's limit. For a box whose key is not registered, set the key's limit by hand as before: USD 30 for each workflow it holds plus the USD of the month's top-ups, on openrouter.ai under Keys or with `services/workflow-spine/scripts/openrouter_appliance_keys.py set-limit --appliance <box id> --limit-usd <amount>` in the truchsess repository.
 
-Change both when a workflow or a top-up is added. Remove this step once the box reads `store/plan`.
+### AI allowance and top-ups (AI1)
+
+A client box's AI use is paid by Old School through the box's own OpenRouter key. Its monthly limit in USD is the hard stop: when it is used up, OpenRouter refuses new AI work until the 1st of the next month (00:00 UTC) or a top-up.
+
+- **The allowance.** Each workflow of the box's plan gives its whole monthly allowance (USD 30) in every month it runs, also in its first and last month; the invoice still counts the days. Single agents give none. Top-ups bought this month add theirs. The store sets the key's limit to this sum, reset monthly.
+- **Who sets it.** The store, with the OpenRouter management key (a store secret the CEO enters in Vercel as `OPENROUTER_MANAGEMENT_KEY`; never in chat, a file or the repository). Once a day (00:17 UTC, `/api/cron/ai-allowance`) every registered box's limit is set to its allowance; at a top-up, at once. A box with no plan yet (an office box before its contract starts) keeps its key as Old School made it. A box whose plan has ended gets limit 0 from the month after. Test boxes and Old School's own boxes (`mark-box`) are never touched.
+- **Top-ups.** A box's administrator buys one inside the box with one Yes: an amount the plan offers, at the plan's top-up rate. The store asks OpenRouter for the new limit first; only when OpenRouter took it does it write the invoice line (this month, plus VAT, in `invoice-csv`) and the record. If OpenRouter refuses, nothing is recorded and the box may try again. At most the plan's cap per box and month; above it the box tells the administrator to ask Old School. Old School's own yes is `add-invoice-line --kind ai-top-up` as before, then `ai-limit-sync` for that box (or wait for the day's sync).
+- **What is stored.** The key's hash (OpenRouter's id for the key), never the key. The limit the store last set, each top-up (CHF, USD, rate, who, when, the limit after) and an audit line for each registration, limit change and top-up.
+
+Set it up once (the CEO, from the `web` folder, with the database address typed at a hidden prompt as for every store command):
+
+1. In Vercel, Project, Settings, Environment Variables: add `OPENROUTER_MANAGEMENT_KEY` (Production), the management key from openrouter.ai, Settings, Management keys. Type it there only. Redeploy.
+2. The plan's top-up amounts and cap (the CEO's answers of 30 Nov: CHF 20, 50 or 100, at most CHF 200 per box and month; CHF 1 buys USD 1), in one `define-plan` with all its other values as before:
+
+```
+node scripts/company-os-store-admin.mjs define-plan --id truchsess ... --top-up-usd-per-chf 1 --top-up-choices-chf 20,50,100 --top-up-cap-chf 200 --by "<your name>"
+```
+
+3. For each client box, after its key is made (`openrouter_appliance_keys.py create` prints "key hash ..."), register the hash and check:
+
+```
+node scripts/company-os-store-admin.mjs register-ai-key --tenant <tenant id> --instance <box id> --hash <key hash> --label "<box name>" --by "<your name>"
+node scripts/company-os-store-admin.mjs ai-keys
+```
+
+4. To set one box's limit now (after an Old School top-up, for example), type the management key at a hidden prompt first, then run the sync, then forget it:
+
+```
+read -s OPENROUTER_MANAGEMENT_KEY && export OPENROUTER_MANAGEMENT_KEY
+node scripts/company-os-store-admin.mjs ai-limit-sync --tenant <tenant id> --instance <box id> --by "<your name>"
+unset OPENROUTER_MANAGEMENT_KEY
+```
+
+A plan defined without `--top-up-choices-chf` offers no top-ups in the box; a later `define-plan` without them keeps what the plan has.
 
 A price changed later goes the same way: `set-price --id <function> --amount-cents <cents>`. It is refused if it puts an agent above the cheapest workflow. Boxes that already hold a function keep the price they were granted at.
 

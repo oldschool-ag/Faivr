@@ -7,7 +7,9 @@ import { normalizePublicKeyPem } from "./publisherKeys";
 import { isPublicSlot, type PublicSlot } from "@/lib/publicCatalogData";
 import type { BundleImage } from "./bundleImages";
 import { applyDueSubscriptionDates, subscriptionAccess } from "./subscriptionOrders.mjs";
-import { boxPlanView } from "./boxPlans.mjs";
+import { boxPlanView, currentMonth } from "./boxPlans.mjs";
+import { aiManaged, topUpByBox, topUpOffer } from "./aiAllowance.mjs";
+import { openRouterKeys } from "./openrouterKeys.mjs";
 
 /**
  * The private store (T6b): Old School's catalog of governed AI workers, installable on
@@ -428,8 +430,33 @@ export type BundleSubscriptionRow = {
 };
 
 /** ST1 plans: the box's plan and the month's lines, the same ones Old School invoices from. */
-export async function boxPlanForAppliance(tenantId: string, instanceId: string, month?: string, client?: Queryable) {
-  return boxPlanView(db(client), { tenantId, instanceId, month });
+export async function boxPlanForAppliance(tenantId: string, instanceId: string, month?: string, client?: Queryable, now = new Date()) {
+  const view = await boxPlanView(db(client), { tenantId, instanceId, month, now });
+  // AI1: whether the store holds this box's key limit (the box then locks its own limit to the
+  // allowance), and what its administrator may top up this month (the current month only)
+  const current = view.month === currentMonth(now);
+  const managed = await aiManaged(db(client), { tenantId, instanceId, now });
+  const topUp = current && managed ? await topUpOffer(db(client), { tenantId, instanceId, now }) : null;
+  return { ...view, aiAllowance: { ...view.aiAllowance, managed, topUp } };
+}
+
+/**
+ * AI1: a top-up a box's administrator bought inside the box: the invoice line, the record and the
+ * key's new limit at OpenRouter, in one transaction (a refused limit leaves nothing recorded).
+ */
+export async function topUpForAppliance(input: { tenantId: string; instanceId: string; amountChfCents: number; requestedBy: string; now?: Date }) {
+  const client = await getPgPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await topUpByBox(client, { ...input, openrouter: openRouterKeys() });
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 /**
