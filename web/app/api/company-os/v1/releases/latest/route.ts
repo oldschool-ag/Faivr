@@ -2,7 +2,7 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { authenticatedJson } from "@/lib/companyOs/http";
 import { getPgPool } from "@/lib/postgres";
-import { latestTruchsessRelease, ReleaseLookupError } from "@/lib/companyOs/truchsessReleases";
+import { releaseForBox, ReleaseLookupError } from "@/lib/companyOs/truchsessReleases";
 
 export async function GET(req: NextRequest) {
   const auth = await authenticatedJson(req);
@@ -18,12 +18,15 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "unsupported_release_channel" }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
   try {
-    const release = await latestTruchsessRelease(getPgPool());
-    console.info(`[company-os-release] box=${auth.principal.instanceId} tag=${release.tag}`);
+    // UR1: the ring comes from the store's record of this signed box, never from the request
+    const release = await releaseForBox(getPgPool(), { tenantId: auth.principal.tenantId, instanceId: auth.principal.instanceId }, req.nextUrl.searchParams);
+    console.info(`[company-os-release] box=${auth.principal.instanceId} ring=${release.ring} tag=${release.tag}`);
     return NextResponse.json(release, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const status = error instanceof ReleaseLookupError ? error.status : 502;
     console.info(`[company-os-release] box=${auth.principal.instanceId} tag=none result=failed status=${status}`);
-    return NextResponse.json({ error: status === 503 ? "release_service_unavailable" : "release_unavailable" }, { status, headers: { "Cache-Control": "no-store" } });
+    const code = error instanceof ReleaseLookupError && (error.message === "release_ring_not_ready" || error.message === "release_report_invalid") ? error.message
+      : status === 503 ? "release_service_unavailable" : "release_unavailable";
+    return NextResponse.json({ error: code }, { status, headers: { "Cache-Control": "no-store" } });
   }
 }

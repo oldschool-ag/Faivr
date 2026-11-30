@@ -37,6 +37,12 @@ export function createStoreDb() {
     CREATE TABLE company_os_plan_audit(id uuid PRIMARY KEY,plan_id text,box_plan_id uuid,action text NOT NULL,administrator text NOT NULL,detail jsonb NOT NULL,created_at timestamptz DEFAULT now());
     CREATE TABLE company_os_enrolment_codes(code_hash text PRIMARY KEY,tenant_id uuid,label text,created_by text,created_at timestamptz DEFAULT now(),expires_at timestamptz,used_at timestamptz,instance_id uuid,key_id text,owner_email text);
     CREATE TABLE company_os_release_channels(channel text PRIMARY KEY,pinned_tag text,updated_at timestamptz DEFAULT now());
+    CREATE TABLE company_os_release_test_box(slot text PRIMARY KEY DEFAULT 'test',tenant_id uuid NOT NULL,instance_id uuid NOT NULL,set_by text NOT NULL,note text,set_at timestamptz NOT NULL DEFAULT now());
+    CREATE TABLE company_os_release_runs(id uuid PRIMARY KEY,tenant_id uuid NOT NULL,instance_id uuid NOT NULL,tag text NOT NULL,started_at timestamptz NOT NULL,last_seen_at timestamptz NOT NULL,ended_at timestamptz);
+    CREATE TABLE company_os_release_problems(tenant_id uuid NOT NULL,instance_id uuid NOT NULL,tag text NOT NULL,reported_at timestamptz NOT NULL,PRIMARY KEY(tenant_id,instance_id,tag));
+    CREATE TABLE company_os_release_ring_state(ring text PRIMARY KEY,tag text,set_at timestamptz,set_by text,held boolean NOT NULL DEFAULT false,held_at timestamptz,held_by text,hold_reason text);
+    INSERT INTO company_os_release_ring_state(ring) VALUES('normal');
+    CREATE TABLE company_os_release_audit(id uuid PRIMARY KEY,action text NOT NULL,tag text,tenant_id uuid,instance_id uuid,administrator text NOT NULL,detail text,created_at timestamptz NOT NULL DEFAULT now());
   `);
   const adapter = db.adapters.createPg();
   return { db, pool: new adapter.Pool() as unknown as import("pg").Pool };

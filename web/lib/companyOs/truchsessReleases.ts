@@ -1,3 +1,5 @@
+import type { Pool, PoolClient } from "pg";
+import { parseReleaseReport, promoteNormalRing, recordReleaseReport, RingError, ringOf, waitingFor } from "./releaseRings.mjs";
 type GithubAsset = { id: number; name: string; size: number; url: string; digest?: string | null };
 type GithubRelease = { tag_name: string; target_commitish: string; published_at: string | null; body: string | null; draft: boolean; prerelease: boolean; assets: GithubAsset[] };
 type CachedRelease = GithubRelease;
@@ -120,11 +122,9 @@ async function checksums(release: GithubRelease) {
   return maps.flat();
 }
 
-export async function latestTruchsessRelease(pool: Parameters<typeof stableTag>[0]) {
-  const pinnedTag = await stableTag(pool);
-  const release = await releaseForTag(pinnedTag);
+async function releaseAnswer(release: CachedRelease, logMissingManifest: boolean) {
   const updateAssets = release.assets.filter(isUpdateAsset);
-  if (!pinnedTag && !updateAssets.some(asset => asset.name.endsWith(".release.json")))
+  if (logMissingManifest && !updateAssets.some(asset => asset.name.endsWith(".release.json")))
     console.error(`Truchsess release ${release.tag_name} has no .release.json update asset after filtering`);
   const checksumEntries = await checksums(release);
   const assets = await Promise.all(updateAssets.map(async (asset) => {
@@ -146,6 +146,71 @@ export async function latestTruchsessRelease(pool: Parameters<typeof stableTag>[
     totalDownloadBytes: assets.reduce((total, asset) => total + asset.size, 0),
     assets,
   };
+}
+
+type RingPool = Pool;
+export type ReleaseBox = { tenantId: string; instanceId: string };
+
+async function inTransaction<T>(pool: RingPool, work: (client: PoolClient) => Promise<T>) {
+  const client = await (pool as Pool).connect();
+  try {
+    await client.query("BEGIN");
+    const result = await work(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function publishedAt(tag: string): Promise<number | null> {
+  try {
+    const parsed = Date.parse((await releaseForTag(tag)).published_at ?? "");
+    return Number.isFinite(parsed) ? parsed : null;
+  } catch (error) {
+    if (error instanceof ReleaseLookupError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+/**
+ * UR1: the release for this box, by the ring the store keeps for it (never one the box names).
+ * The stable pin, when set, is the emergency pin for both rings (D2). The test ring gets the newest
+ * published release; the normal ring gets its own release (moved forward first, when the test box
+ * has run a newer one for 24 hours with no problem) and, while a newer one waits, the waiting line.
+ * The box's report (running, problem) is recorded first; it never decides the ring.
+ */
+export async function releaseForBox(pool: RingPool, box: ReleaseBox, params: URLSearchParams, clock: () => Date = () => new Date()) {
+  let report: { running: string | null; problem: string | null };
+  try { report = parseReleaseReport(params); }
+  catch (error) { if (error instanceof RingError) throw new ReleaseLookupError(400, error.code); throw error; }
+  const now = clock();
+  if (report.running || report.problem) {
+    // a report that cannot be written never stops the box's update check
+    try { await inTransaction(pool, client => recordReleaseReport(client, { ...box, ...report, now })); }
+    catch (error) { console.error(`[company-os-release] box=${box.instanceId} report not recorded: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  const pinnedTag = await stableTag(pool);
+  const ring = await ringOf(pool, box) as "test" | "normal";
+  if (pinnedTag) return { ...await releaseAnswer(await releaseForTag(pinnedTag), false), ring, waiting: null };
+  if (ring === "test") return { ...await releaseAnswer(await releaseForTag(null), true), ring, waiting: null };
+  const state = await inTransaction(pool, client => promoteNormalRing(client, { now, publishedAt }));
+  if (!state.tag) throw new ReleaseLookupError(503, "release_ring_not_ready");
+  const release = await releaseForTag(state.tag);
+  const answer = await releaseAnswer(release, false);
+  let waiting: { tag: string; after: string | null; line: string } | null = null;
+  try {
+    const newest = await releaseForTag(null);
+    if (newest.tag_name !== release.tag_name && Date.parse(newest.published_at ?? "") > Date.parse(release.published_at ?? ""))
+      waiting = await waitingFor(pool, { newestTag: newest.tag_name, now });
+  } catch (error) {
+    // the waiting line is information; the box still gets its release
+    console.error(`[company-os-release] box=${box.instanceId} waiting line unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return { ...answer, ring, waiting };
 }
 
 export function resetTruchsessReleaseCacheForTests() { cache.clear(); }

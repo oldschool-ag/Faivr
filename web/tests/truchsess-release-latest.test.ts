@@ -105,6 +105,8 @@ describe("latest Truchsess release", () => {
     const enrolled = await body(response);
     appliance.instanceId = enrolled.instanceId as string;
     appliance.keyId = enrolled.keyId as string;
+    // UR1: these tests cover the newest release's assets, which is what the test ring gets
+    await holder.pool.query("INSERT INTO company_os_release_test_box(slot,tenant_id,instance_id,set_by) VALUES('test',$1,$2,'test')", [appliance.tenantId, appliance.instanceId]);
   });
 
   afterEach(async () => {
