@@ -111,6 +111,10 @@ describe.skipIf(!url)("UR1 update rings on Postgres", () => {
   });
   it("does not promote a release box 2 reports a problem with while the promotion waits for GitHub (Codex P1)", async () => {
     const PROBLEM = "truchsess-iso-20261129-ddddddd";
+    // its own setup: box 2 is the test box, no stable pin (the test also runs alone)
+    await admin.query("UPDATE company_os_release_channels SET pinned_tag=NULL WHERE channel='stable'");
+    if (!(await admin.query("SELECT 1 FROM company_os_release_test_box WHERE instance_id=$1", [box2])).rowCount)
+      await setRing(admin, { tenantId, instanceId: box2, ring: "test", administrator: "the CEO", note: "box 2", now: T0 });
     await releaseNow(admin, { tag: OLDER, administrator: "the CEO", unreported: true, now: T0 });
     await recordReleaseReport(admin, { tenantId, instanceId: box2, running: PROBLEM, problem: null, now: at(1) });
     await recordReleaseReport(admin, { tenantId, instanceId: box2, running: PROBLEM, problem: null, now: at(25.5) });
@@ -118,17 +122,19 @@ describe.skipIf(!url)("UR1 update rings on Postgres", () => {
     try {
       // box 2's problem report is written but not yet committed (it holds box 2's lock) when the promotion rechecks:
       // only the lock makes the promotion wait for it and see it
+      let asked = 0;
       await reporter.query("BEGIN");
       await recordReleaseReport(reporter, { tenantId, instanceId: box2, running: OLDER, problem: PROBLEM, now: at(26) });
       await promoter.query("BEGIN");
       const promotion = promoteNormalRing(promoter, {
         now: at(26),
-        publishedAt: async tag => (tag === PROBLEM ? Date.parse("2026-11-29T10:00:00Z") : Date.parse("2026-11-28T10:00:00Z")),
+        publishedAt: async tag => { asked += 1; return tag === PROBLEM ? Date.parse("2026-11-29T10:00:00Z") : Date.parse("2026-11-28T10:00:00Z"); },
       });
       await new Promise(resolve => setTimeout(resolve, 300));
       await reporter.query("COMMIT");
       const state = await promotion;
       await promoter.query("COMMIT");
+      expect(asked, "the promotion got as far as the publish dates: the case was really tried").toBeGreaterThan(0);
       expect(state.tag).toBe(OLDER);
     } finally {
       await promoter.end();
