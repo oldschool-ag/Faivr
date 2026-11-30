@@ -177,4 +177,28 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
     const retired = await admin.query("SELECT key_hash,stopped_at FROM company_os_retired_ai_keys WHERE instance_id=$1", [box3]);
     expect(retired.rows).toEqual([{ key_hash: hash, stopped_at: null }]);
   });
+
+  it("Codex P2 (round 2): two registrations for one box at the same time each retire the key they replace", async () => {
+    const box4 = randomUUID();
+    await admin.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem','box 4',now())", [tenantId, box4]);
+    await registerAiKey(admin, { tenantId, instanceId: box4, keyHash: "box4first0123456789abcd", administrator: ADMIN });
+    const [a, b] = [await connect(), await connect()];
+    try {
+      // A registers a new key and holds its transaction open; B registers another one meanwhile
+      await a.query("BEGIN");
+      await registerAiKey(a, { tenantId, instanceId: box4, keyHash: "box4seconda123456789ab", administrator: ADMIN });
+      const second = inTransaction(b, () => registerAiKey(b, { tenantId, instanceId: box4, keyHash: "box4thirdb0123456789ab", administrator: ADMIN }));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await a.query("COMMIT");
+      await second;
+    } finally {
+      await a.end();
+      await b.end();
+    }
+    const registered = await admin.query("SELECT key_hash FROM company_os_box_ai_keys WHERE instance_id=$1", [box4]);
+    expect(registered.rows).toEqual([{ key_hash: "box4thirdb0123456789ab" }]);
+    const retired = await admin.query("SELECT key_hash FROM company_os_retired_ai_keys WHERE instance_id=$1 ORDER BY key_hash", [box4]);
+    // both keys that were replaced are on the list to be stopped; none is lost
+    expect(retired.rows).toEqual([{ key_hash: "box4first0123456789abcd" }, { key_hash: "box4seconda123456789ab" }]);
+  });
 });

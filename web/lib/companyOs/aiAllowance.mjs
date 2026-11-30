@@ -91,7 +91,9 @@ export async function registerAiKey(db, input) {
   const hash = keyHash(input.keyHash);
   const admin = administrator(input.administrator);
   const label = typeof input.label === "string" && input.label.trim() ? input.label.trim().slice(0, 120) : null;
-  const box = await db.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 AND revoked_at IS NULL", [tenantId, instanceId]);
+  // Codex P2 (round 2): the box's enrolment rows are locked first, so two registrations for one box run one
+  // after the other and each retires the key it actually replaces (also when the box had no key yet)
+  const box = await db.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 AND revoked_at IS NULL FOR UPDATE", [tenantId, instanceId]);
   if (!box.rowCount) throw new OrderError("box_not_enrolled", 404);
   const taken = await db.query("SELECT tenant_id,instance_id FROM company_os_box_ai_keys WHERE key_hash=$1", [hash]);
   if (taken.rowCount && (String(taken.rows[0].tenant_id) !== tenantId || String(taken.rows[0].instance_id) !== instanceId)) throw new OrderError("ai_key_registered_for_another_box", 409);
@@ -124,6 +126,8 @@ export async function unregisterAiKey(db, input) {
   const instanceId = boxId(input.instanceId, "instance");
   const admin = administrator(input.administrator);
   const now = input.now ?? new Date();
+  // the same lock as a registration of this box, so the two never cross
+  await db.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
   const key = await db.query("SELECT key_hash FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
   if (!key.rowCount) throw new OrderError("ai_key_not_registered", 404);
   await retire(db, key.rows[0].key_hash, tenantId, instanceId, admin, now);
