@@ -282,6 +282,8 @@ export async function assignPlan(client, input) {
   // the box's row first, then the plan's: two assignments on one box (also of different plans) run one after the other
   const box = await client.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 AND revoked_at IS NULL FOR UPDATE", [input.tenantId, input.instanceId]);
   if (!box.rowCount) throw new OrderError("box_not_enrolled", 404);
+  // Codex P2: the box's due dates first, under its lock (a plan or order that ended but was not swept)
+  await applyDueSubscriptionDates(client, { tenantId: input.tenantId, instanceId: input.instanceId, now });
   // the plan row is locked while customers are counted, so two boxes cannot get the same number
   const found = await client.query("SELECT * FROM company_os_plans WHERE id=$1 FOR UPDATE", [input.planId]);
   const plan = found.rows[0];
@@ -365,6 +367,9 @@ export async function endPlan(client, input) {
   const plan = found.rows[0];
   if (!plan) throw new OrderError("box_plan_not_found", 404);
   if (plan.ended_by) throw new OrderError("box_plan_already_ended");
+  // Codex P2: the box's due dates first, under its lock, then the subscriptions to end are collected:
+  // one whose order already ended is swept here and is not among them
+  await applyDueSubscriptionDates(client, { tenantId: plan.tenant_id, instanceId: plan.instance_id, now });
   let effective = new Date(now.getTime() + graceDays * DAY_MS);
   if (plan.ends_at && new Date(plan.ends_at).getTime() < effective.getTime()) effective = new Date(plan.ends_at);
   const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim().slice(0, 500) : null;
@@ -373,7 +378,8 @@ export async function endPlan(client, input) {
   // the subscriptions end at the plan's exact deadline, not at a rounded number of days; they are
   // ended before the plan's own end is written, so the date sweep (which also follows a plan's end)
   // cannot end them while this loop still works through them
-  for (const row of subscriptions.rows) ended.push(await endSubscriptionByAdmin(client, { subscriptionId: row.id, graceDays, effectiveAt: effective, administrator: admin, reason: reason ?? `plan ${plan.plan_id} ended`, now, withPlan: true }));
+  // each without a sweep of its own: one sweep follows once the plan's end is written
+  for (const row of subscriptions.rows) ended.push(await endSubscriptionByAdmin(client, { subscriptionId: row.id, graceDays, effectiveAt: effective, administrator: admin, reason: reason ?? `plan ${plan.plan_id} ended`, now, withPlan: true, sweep: false }));
   await client.query("UPDATE company_os_box_plans SET ends_at=$2,ended_by=$3,end_reason=$4 WHERE id=$1", [plan.id, effective.toISOString(), admin, reason]);
   // a subscription an administrator already ended later than the plan now ends with the plan; an earlier end stays
   const later = await client.query("SELECT id FROM company_os_bundle_subscriptions WHERE box_plan_id=$1 AND billing_provider=$2 AND subscription_state='cancel_at_period_end' AND admin_ended_at IS NOT NULL AND cancel_effective_at>$3", [plan.id, INVOICE, effective.toISOString()]);
@@ -382,7 +388,7 @@ export async function endPlan(client, input) {
     await client.query("UPDATE company_os_installations SET billing_cancel_effective_at=$2,updated_at=$3 WHERE bundle_subscription_id=$1", [row.id, effective.toISOString(), now.toISOString()]);
     ended.push({ subscriptionId: row.id, billing: INVOICE, subscriptionState: "cancel_at_period_end", effectiveAt: effective.toISOString(), endedBy: admin });
   }
-  if (later.rowCount && effective.getTime() <= now.getTime()) await applyDueSubscriptionDates(client, { now });
+  if (effective.getTime() <= now.getTime()) await applyDueSubscriptionDates(client, { now });
   await planAudit(client, "plan_ended", admin, { effectiveAt: effective.toISOString(), graceDays, reason, subscriptions: ended.map((item) => item.subscriptionId) }, { planId: plan.plan_id, boxPlanId: plan.id }, now);
   return { boxPlanId: plan.id, endsAt: effective.toISOString(), endedBy: admin, subscriptions: ended };
 }

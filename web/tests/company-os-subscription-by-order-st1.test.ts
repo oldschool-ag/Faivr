@@ -498,10 +498,12 @@ describe("ST1: a subscription by order (billed by invoice)", () => {
     const workflow = await grant({ endsOn: "2099-12-31" });
     const agent = (bundleId: string) => grantSubscriptionByOrder(holder.pool, { tenantId, instanceId: appliance.instanceId, bundleId, startsOn: today(), administrator: ADMIN });
     await expect(agent("assistant-a")).resolves.toMatchObject({ subscriptionState: "active" });
-    await passEndDate(workflow.subscriptionId);
-    await expect(agent("assistant-b")).rejects.toThrow("agent_needs_a_workflow_on_the_box");
-    await holder.pool.query("UPDATE company_os_bundle_subscriptions SET billing_ends_at=NULL WHERE id=$1", [workflow.subscriptionId]);
+    // the box's only workflow is being ended by an administrator (a grace): no new agent rides on it
     await endSubscriptionByAdmin(holder.pool, { subscriptionId: workflow.subscriptionId, graceDays: 14, administrator: ADMIN });
+    await expect(agent("assistant-b")).rejects.toThrow("agent_needs_a_workflow_on_the_box");
+    // a second copy of the workflow whose order end date passed, not swept yet: none either
+    const second = await grantSubscriptionByOrder(holder.pool, { tenantId, instanceId: appliance.instanceId, bundleId: BUNDLE, copyNumber: 2, startsOn: today(), endsOn: "2099-12-31", administrator: ADMIN });
+    await passEndDate(second.subscriptionId);
     await expect(agent("assistant-c")).rejects.toThrow("agent_needs_a_workflow_on_the_box");
   });
 

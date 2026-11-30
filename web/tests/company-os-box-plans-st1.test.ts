@@ -401,6 +401,47 @@ describe("ST1 plans: what Old School invoices per box", () => {
     await expect(again("2027-01-15")).resolves.toMatchObject({ subscriptionState: "active" });
   });
 
+  it("Codex P2: end-plan with an unswept expired workflow ends the plan in either order, and January bills each day once", async () => {
+    for (const expiredFirst of [false, true]) {
+      const box = await newBox(expiredFirst ? "expired first" : "expired second");
+      const assigned = await assign(box, { startsOn: "2027-01-01" });
+      const extra = await grant(box, "extra-workflow", { startsOn: "2027-01-01", ...(expiredFirst ? {} : { endsOn: "2027-01-10" }) });
+      const customers = (await holder.pool.query("SELECT id FROM company_os_bundle_subscriptions WHERE instance_id=$1 AND bundle_id='customers'", [box])).rows[0].id as string;
+      // the plan's own workflow (collected first) or the extra one (second): its order ended on 10 January, not swept
+      if (expiredFirst) await holder.pool.query("UPDATE company_os_bundle_subscriptions SET billing_ends_at='2027-01-10T00:00:00Z' WHERE id=$1", [customers]);
+      const ended = await endPlan(holder.pool, { boxPlanId: assigned.boxPlanId, graceDays: 0, administrator: ADMIN, now: new Date("2027-01-20T00:00:00.000Z") });
+      expect(ended.endsAt).toBe("2027-01-20T00:00:00.000Z");
+      const states = await holder.pool.query("SELECT id,subscription_state FROM company_os_bundle_subscriptions WHERE instance_id=$1", [box]);
+      expect(states.rows.map((row) => row.subscription_state)).toEqual(["cancelled", "cancelled"]);
+      const january = await invoiceLines(holder.pool, { month: "2027-01", tenantId, instanceId: box });
+      const expiredName = expiredFirst ? "Customers" : "Extra workflow";
+      const runningName = expiredFirst ? "Extra workflow" : "Customers";
+      expect(kinds(january, "box").map((line) => line[3])).toEqual(["19 of 31 days"]);
+      expect(Object.fromEntries(kinds(january, "workflow").map((line) => [line[1], line[3]]))).toEqual({ [expiredName]: "9 of 31 days", [runningName]: "19 of 31 days" });
+      expect(extra.subscriptionId).toBeTruthy();
+    }
+  });
+
+  it("Codex P2: an order that ended but was not swept yet does not block a new grant, a new plan or read as endable", async () => {
+    const box = await newBox("unswept");
+    // a workflow by order until 10 January: on 16 January it is ended, though no sweep ran
+    const first = await grant(box, "extra-workflow", { startsOn: "2027-01-01", endsOn: "2027-01-10" });
+    await expect(grant(box, "extra-workflow", { startsOn: "2027-01-16", now: new Date("2027-01-16T00:00:00.000Z") })).resolves.toMatchObject({ subscriptionState: "active" });
+    expect((await holder.pool.query("SELECT subscription_state FROM company_os_bundle_subscriptions WHERE id=$1", [first.subscriptionId])).rows[0].subscription_state).toBe("cancelled");
+    // a plan that ran until 15 January: a replacement from 16 January grants its workflow again
+    const planBox = await newBox("plan ran out");
+    await assign(planBox, { startsOn: "2027-01-01", endsOn: "2027-01-15" });
+    await otherPlan("next-plan", { name: "Next plan" });
+    await setPlanFunction(holder.pool, { planId: "next-plan", bundleId: "customers", granted: true, administrator: ADMIN });
+    await expect(assignPlan(holder.pool, { tenantId, instanceId: planBox, planId: "next-plan", startsOn: "2027-01-16", administrator: ADMIN, now: new Date("2027-01-16T00:00:00.000Z") }))
+      .resolves.toMatchObject({ planId: "next-plan" });
+    // end-subscription on an order that already ended says so instead of writing an administrator's end
+    const endBox = await newBox("ended already");
+    const done = await grant(endBox, "extra-workflow", { startsOn: "2027-01-01", endsOn: "2027-01-10" });
+    await expect(endSubscriptionByAdmin(holder.pool, { subscriptionId: done.subscriptionId, graceDays: 0, administrator: ADMIN, now: new Date("2027-01-16T00:00:00.000Z") }))
+      .rejects.toThrow("subscription_state_mismatch:cancelled");
+  });
+
   it("Codex P2: a month with a plan before VAT and a plan with VAT applies each plan's basis", async () => {
     await otherPlan("net-plan");
     await otherPlan("gross-plan", { boxChf: "108.10", pricesExcludeVat: false });

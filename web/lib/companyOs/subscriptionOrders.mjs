@@ -155,6 +155,9 @@ export async function grantSubscriptionByOrder(client, input) {
   // their checks (one live copy, one currency, the box's plan) see each other's work
   const box = await client.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 AND revoked_at IS NULL FOR UPDATE", [input.tenantId, input.instanceId]);
   if (!box.rowCount) throw new OrderError("box_not_enrolled", 404);
+  // Codex P2: the box's due dates first, under its lock: an order that ended but was not swept yet
+  // is no live copy any more (the admin command runs no sweep of its own)
+  await applyDueSubscriptionDates(client, { tenantId: input.tenantId, instanceId: input.instanceId, now });
   const bundle = await client.query("SELECT id,name,status,monthly_price_cents,currency,kind,ai_allowance_usd_cents FROM company_os_function_bundles WHERE id=$1", [input.bundleId]);
   if (!bundle.rowCount) throw new OrderError("bundle_not_found", 404);
   if (bundle.rows[0].status !== "active") throw new OrderError("bundle_not_active");
@@ -247,6 +250,10 @@ export async function endSubscriptionByAdmin(client, input) {
   // box run one after the other and the last-workflow check below sees the other's end
   const owner = await client.query("SELECT tenant_id,instance_id FROM company_os_bundle_subscriptions WHERE id=$1", [input.subscriptionId]);
   if (owner.rowCount) await client.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [owner.rows[0].tenant_id, owner.rows[0].instance_id]);
+  // Codex P2: the box's due dates first, under its lock, so every check below reads the box as it is
+  // (end-plan sweeps once for all its subscriptions and passes sweep: false)
+  const sweep = input.sweep !== false;
+  if (sweep && owner.rowCount) await applyDueSubscriptionDates(client, { tenantId: owner.rows[0].tenant_id, instanceId: owner.rows[0].instance_id, now });
   const found = await client.query("SELECT id,subscription_state,billing_provider,billing_ends_at,admin_ended_at,cancel_effective_at,box_plan_id,bundle_id,invoice_kind FROM company_os_bundle_subscriptions WHERE id=$1 FOR UPDATE", [input.subscriptionId]);
   const row = found.rows[0];
   if (!row) throw new OrderError("subscription_not_found", 404);
@@ -278,8 +285,8 @@ export async function endSubscriptionByAdmin(client, input) {
   await client.query("UPDATE company_os_installations SET subscription_state='cancel_at_period_end',billing_cancel_effective_at=$2,updated_at=$3 WHERE bundle_subscription_id=$1", [row.id, effective.toISOString(), now.toISOString()]);
   await audit(client, row.id, "ended_by_admin", admin, { graceDays, effectiveAt: effective.toISOString(), billing: row.billing_provider ?? null, providerTold: false, reason }, now);
   const ended = { subscriptionId: row.id, billing: row.billing_provider ?? null, subscriptionState: "cancel_at_period_end", effectiveAt: effective.toISOString(), endedBy: admin };
-  // a grace of 0 days ends it now
-  if (effective.getTime() <= now.getTime()) await applyDueSubscriptionDates(client, { now });
+  // a grace of 0 days ends it now (end-plan sweeps once after all its subscriptions)
+  if (sweep && effective.getTime() <= now.getTime()) await applyDueSubscriptionDates(client, { now });
   return ended;
 }
 
