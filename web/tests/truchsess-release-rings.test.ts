@@ -9,7 +9,8 @@ import { GET as latestRelease } from "@/app/api/company-os/v1/releases/latest/ro
 import { enrol } from "@/app/api/company-os/v1/storeHandlers";
 import { issueEnrolmentCode } from "@/lib/companyOs/privateStore";
 import { releaseForBox, resetTruchsessReleaseCacheForTests } from "@/lib/companyOs/truchsessReleases";
-import { holdNormalRing, releaseNow, ringOf, setRing, WAITING_HELD, WAITING_UNDATED } from "@/lib/companyOs/releaseRings.mjs";
+import { holdNormalRing, releaseNow, ringOf, setRing, WAITING_HELD, WAITING_SOON, WAITING_UNDATED } from "@/lib/companyOs/releaseRings.mjs";
+import { runReleaseAdmin } from "../scripts/store-release-admin.mjs";
 import { createStoreDb, ed25519Pair, signedRequest, type Appliance } from "./helpers/companyOsStoreDb";
 
 /**
@@ -99,7 +100,7 @@ describe("UR1 update rings: the store decides which release each box gets", () =
   });
 
   it("keeps the normal ring on the tested release until box 2 has run the newer one for 24 hours, then gives it", async () => {
-    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, now: T0 });
+    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
     expect((await runs(box2, T0)).tag).toBe(NEWEST);
 
     const waiting = await ask(client, at(23));
@@ -110,7 +111,7 @@ describe("UR1 update rings: the store decides which release each box gets", () =
     await runs(box2, at(23.5));
     const notYet = await ask(client, at(24.5));
     expect(notYet.tag).toBe(TESTED);
-    expect(notYet.waiting?.line).toBe(WAITING_UNDATED);
+    expect(notYet.waiting).toEqual({ tag: NEWEST, after: null, line: WAITING_SOON });
 
     await runs(box2, at(24.1));
     const moved = await ask(client, at(24.2));
@@ -120,26 +121,38 @@ describe("UR1 update rings: the store decides which release each box gets", () =
     ]);
   });
 
-  it("never gives the normal ring a release box 2 reported a problem with", async () => {
-    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, now: T0 });
+  it("keeps a release box 2 went back from away from the clients until box 2 has run it a full day again", async () => {
+    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
     await runs(box2, T0);
-    // the self-check failed and box 2 returned to the tested release by itself
-    await ask(box2, at(1), `&running=${TESTED}&problem=${NEWEST}`);
-    // even when it runs the release again for more than a day
-    await runs(box2, at(2));
-    await runs(box2, at(30));
-    const answer = await ask(client, at(31));
-    expect(answer.tag).toBe(TESTED);
-    expect(answer.waiting?.line).toBe(WAITING_HELD);
+    // 20 hours in, the self-check failed (or someone pressed Roll back): box 2 returned to the tested release
+    await ask(box2, at(20), `&running=${TESTED}&problem=${NEWEST}`);
+    const held = await ask(client, at(30));
+    expect([held.tag, held.waiting?.line]).toEqual([TESTED, WAITING_HELD]);
+    // box 2 runs it again: the day starts again from that moment
+    await runs(box2, at(31));
+    const dated = await ask(client, at(40));
+    expect([dated.tag, dated.waiting?.after]).toEqual([TESTED, at(55).toISOString()]);
+    await runs(box2, at(55.5));
+    expect((await ask(client, at(56))).tag).toBe(NEWEST);
+  });
+
+  it("never moves the normal ring to a release that is not published, even its first one", async () => {
+    const local = "truchsess-iso-dev-local";
+    await ask(box2, T0, `&running=${local}`);
+    await ask(box2, at(25), `&running=${local}`);
+    const response = await latestRelease(signedRequest(client, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
+    expect([response.status, (await body(response)).error]).toEqual([503, "release_ring_not_ready"]);
+    expect((await audit()).map(row => row.action)).not.toContain("promoted");
   });
 
   it("holds the normal ring back, and release now lets the release through and ends the hold", async () => {
-    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, now: T0 });
+    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
     await runs(box2, T0);
     await holdNormalRing(holder.pool, { administrator: ADMIN, reason: "wait for the Monday check", now: at(1) });
     await runs(box2, at(25));
     const held = await ask(client, at(26));
     expect([held.tag, held.waiting?.line]).toEqual([TESTED, WAITING_HELD]);
+    expect((await ask(box2, at(26))).tag, "a hold acts on the normal ring only").toBe(NEWEST);
 
     const released = await releaseNow(holder.pool, { tag: NEWEST, administrator: ADMIN, now: at(27) });
     expect([released.tag, released.held]).toEqual([NEWEST, false]);
@@ -148,15 +161,16 @@ describe("UR1 update rings: the store decides which release each box gets", () =
   });
 
   it("lets no box put itself in the test ring, and counts only box 2's reports", async () => {
-    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, now: T0 });
+    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
     const response = await latestRelease(signedRequest(client, "GET", `/api/company-os/v1/releases/latest?channel=stable&ring=test&running=${NEWEST}`));
     const answer = await body(response);
     expect(response.status).toBe(200);
     expect([answer.tag, answer.ring]).toEqual([TESTED, "normal"]);
     expect((await holder.pool.query("SELECT instance_id FROM company_os_release_test_box")).rows).toEqual([{ instance_id: box2.instanceId }]);
-    // the client box's own report is recorded, but a day of it moves nothing
-    expect((await holder.pool.query("SELECT tag FROM company_os_release_runs WHERE instance_id=$1", [client.instanceId])).rows).toEqual([{ tag: NEWEST }]);
-    await ask(client, at(30), `&running=${NEWEST}`);
+    // the client box's report is checked but not kept: only box 2's counts, and no other box makes the store write rows
+    await ask(client, at(30), `&running=${NEWEST}&problem=${TESTED}`);
+    expect((await holder.pool.query("SELECT tag FROM company_os_release_runs")).rows).toEqual([]);
+    expect((await holder.pool.query("SELECT tag FROM company_os_release_problems")).rows).toEqual([]);
     expect((await ask(client, at(31))).tag).toBe(TESTED);
   });
 
@@ -173,7 +187,7 @@ describe("UR1 update rings: the store decides which release each box gets", () =
   });
 
   it("never moves the normal ring back to a release older than its own", async () => {
-    await releaseNow(holder.pool, { tag: NEWEST, administrator: ADMIN, now: T0 });
+    await releaseNow(holder.pool, { tag: NEWEST, administrator: ADMIN, unreported: true, now: T0 });
     await ask(box2, T0, `&running=${TESTED}`);
     await ask(box2, at(25), `&running=${TESTED}`);
     expect((await ask(client, at(26))).tag).toBe(NEWEST);
@@ -184,6 +198,50 @@ describe("UR1 update rings: the store decides which release each box gets", () =
     await holder.pool.query("INSERT INTO company_os_release_channels(channel,pinned_tag) VALUES('stable',$1)", [TESTED]);
     expect((await ask(box2, T0)).tag).toBe(TESTED);
     expect((await ask(client, T0)).tag).toBe(TESTED);
+  });
+
+  it("tells a box that waits before box 2 runs the newer release, and nothing to a box that already runs it", async () => {
+    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
+    expect((await ask(client, T0)).waiting).toEqual({ tag: NEWEST, after: null, line: WAITING_UNDATED });
+    // a box that runs the newest already (a hotfix pinned earlier, or box 2 back in the normal ring)
+    expect((await ask(client, T0, `&running=${NEWEST}`)).waiting).toBeNull();
+    // with no test box, nothing moves by itself
+    await setRing(holder.pool, { tenantId: box2.tenantId, instanceId: box2.instanceId, ring: "normal", administrator: ADMIN, now: T0 });
+    expect((await ask(client, T0)).waiting?.line).toBe(WAITING_HELD);
+  });
+
+  it("takes the normal ring back to an older release with release-now --hold, and refuses a tag box 2 never ran", async () => {
+    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
+    await runs(box2, T0);
+    await runs(box2, at(24.5));
+    expect((await ask(client, at(25))).tag).toBe(NEWEST);
+    // the clients have trouble with it: back to the tested release, and it stays there
+    await expect(releaseNow(holder.pool, { tag: "truchsess-iso-20261129-mistype", administrator: ADMIN, now: at(26) })).rejects.toMatchObject({ code: "release_not_reported_by_test_box:truchsess-iso-20261129-mistype" });
+    await expect(releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, now: at(26) })).rejects.toMatchObject({ code: `release_not_reported_by_test_box:${TESTED}` });
+    const back = await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, hold: true, unreported: true, now: at(26) });
+    expect([back.tag, back.held]).toEqual([TESTED, true]);
+    await runs(box2, at(40));
+    expect((await ask(client, at(41))).tag).toBe(TESTED);
+  });
+
+  it("runs every admin command in one transaction and logs it, set-stable too", async () => {
+    const admin = async (...argv: string[]) => {
+      const connection = await holder.pool.connect();
+      try { return await runReleaseAdmin(argv, connection, { now: T0, user: "shell-user" }); } finally { connection.release(); }
+    };
+    expect((await admin("set-stable", TESTED, "--by", ADMIN)).code).toBe(0);
+    expect((await admin("clear")).code).toBe(0);
+    expect((await admin("bogus")).code).toBe(2);
+    const refused = await admin("hold");
+    expect([refused.code, refused.err]).toEqual([1, "administrator_required"]);
+    const mistyped = await admin("release-now", "truchsess-iso-nope", "--by", ADMIN);
+    expect([mistyped.code, mistyped.err]).toEqual([1, "release_not_reported_by_test_box:truchsess-iso-nope"]);
+    expect((await admin("release-now", TESTED, "--by", ADMIN, "--unreported", "--hold")).code).toBe(0);
+    const rings = JSON.parse((await admin("rings")).out);
+    expect([rings.normalRing.tag, rings.normalRing.held, rings.testRing.instanceId]).toEqual([TESTED, true, box2.instanceId]);
+    expect((await audit()).map(row => [row.action, row.tag, row.administrator])).toEqual([
+      ["ring-test", null, ADMIN], ["stable-pinned", TESTED, ADMIN], ["stable-cleared", null, "shell-user"], ["release-now", TESTED, ADMIN],
+    ]);
   });
 
   it("refuses a report that is not a release tag", async () => {

@@ -181,20 +181,22 @@ async function publishedAt(tag: string): Promise<number | null> {
  * The stable pin, when set, is the emergency pin for both rings (D2). The test ring gets the newest
  * published release; the normal ring gets its own release (moved forward first, when the test box
  * has run a newer one for 24 hours with no problem) and, while a newer one waits, the waiting line.
- * The box's report (running, problem) is recorded first; it never decides the ring.
+ * The test box's report (running, problem) is recorded first; another box's report is checked and
+ * not kept (only the test box's counts, and no other box makes the store write rows). A report never
+ * decides the ring.
  */
 export async function releaseForBox(pool: RingPool, box: ReleaseBox, params: URLSearchParams, clock: () => Date = () => new Date()) {
   let report: { running: string | null; problem: string | null };
   try { report = parseReleaseReport(params); }
   catch (error) { if (error instanceof RingError) throw new ReleaseLookupError(400, error.code); throw error; }
   const now = clock();
-  if (report.running || report.problem) {
+  const ring = await ringOf(pool, box) as "test" | "normal";
+  if (ring === "test" && (report.running || report.problem)) {
     // a report that cannot be written never stops the box's update check
     try { await inTransaction(pool, client => recordReleaseReport(client, { ...box, ...report, now })); }
     catch (error) { console.error(`[company-os-release] box=${box.instanceId} report not recorded: ${error instanceof Error ? error.message : String(error)}`); }
   }
   const pinnedTag = await stableTag(pool);
-  const ring = await ringOf(pool, box) as "test" | "normal";
   if (pinnedTag) return { ...await releaseAnswer(await releaseForTag(pinnedTag), false), ring, waiting: null };
   if (ring === "test") return { ...await releaseAnswer(await releaseForTag(null), true), ring, waiting: null };
   const state = await inTransaction(pool, client => promoteNormalRing(client, { now, publishedAt }));
@@ -204,7 +206,8 @@ export async function releaseForBox(pool: RingPool, box: ReleaseBox, params: URL
   let waiting: { tag: string; after: string | null; line: string } | null = null;
   try {
     const newest = await releaseForTag(null);
-    if (newest.tag_name !== release.tag_name && Date.parse(newest.published_at ?? "") > Date.parse(release.published_at ?? ""))
+    // nothing waits for a box that already runs the newest release (a hotfix pinned earlier, or box 2 back in the normal ring)
+    if (newest.tag_name !== release.tag_name && newest.tag_name !== report.running && Date.parse(newest.published_at ?? "") > Date.parse(release.published_at ?? ""))
       waiting = await waitingFor(pool, { newestTag: newest.tag_name, now });
   } catch (error) {
     // the waiting line is information; the box still gets its release

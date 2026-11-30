@@ -7,8 +7,9 @@
 //
 // The store decides the ring from the box's enrolment (the signed tenant and box id), never from
 // anything the box sends. What the box sends is only its report: the release it runs (running)
-// and a release that failed its self-check on it (problem), inside the signed query of its
-// release request. The strongest signal the box has: the release runs, its self-check passed
+// and a release it left after a failed self-check or a Roll back (problem), inside the signed
+// query of its release request. Only the test box's report is kept: it is the only one that counts,
+// and no other box can make the store write rows. The strongest signal the box has: the release runs, its self-check passed
 // (a failed self-check returns the box to the previous version by itself and is reported as a
 // problem), and the box keeps reporting it. A test box that goes quiet blocks the move: the
 // 24 hours count only up to its last report.
@@ -29,6 +30,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const WAITING_DATED = "A newer version is being tested and comes to this box after {date}.";
 export const WAITING_UNDATED = "A newer version is being tested and comes to this box one day after the test box runs it.";
 export const WAITING_HELD = "A newer version is being tested. It comes to this box when Old School releases it.";
+export const WAITING_SOON = "A newer version has been tested and comes to this box soon.";
 
 export class RingError extends Error {
   /** @param {string} code @param {number} [status] */
@@ -138,7 +140,7 @@ export async function recordReleaseReport(db, input) {
   await db.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [input.tenantId, input.instanceId]);
   if (input.problem)
     await db.query(
-      "INSERT INTO company_os_release_problems(tenant_id,instance_id,tag,reported_at) VALUES($1,$2,$3,$4) ON CONFLICT (tenant_id,instance_id,tag) DO NOTHING",
+      "INSERT INTO company_os_release_problems(tenant_id,instance_id,tag,reported_at) VALUES($1,$2,$3,$4) ON CONFLICT (tenant_id,instance_id,tag) DO UPDATE SET reported_at=EXCLUDED.reported_at",
       [input.tenantId, input.instanceId, input.problem, input.now],
     );
   if (!input.running) return;
@@ -155,19 +157,26 @@ export async function recordReleaseReport(db, input) {
   );
 }
 
+/** The last time the test box reported each release as a problem. @param {Db} db @param {{ tenant_id: string; instance_id: string }} box */
+async function problemTimes(db, box) {
+  const problems = await db.query("SELECT tag,reported_at FROM company_os_release_problems WHERE tenant_id=$1 AND instance_id=$2", [box.tenant_id, box.instance_id]);
+  return new Map(problems.rows.map((row) => [String(row.tag), ms(row.reported_at)]));
+}
+
 /**
  * The test box's runs that count, newest start first: the test box reported the release at least
- * 24 hours after it first reported it, and never reported a problem with that release.
+ * 24 hours after it first reported it, and reported no problem with that release since that run
+ * began (a problem before it, from an earlier try that went back, does not count against a later
+ * run that held for a day).
  * @param {Db} db
  */
 export async function qualifiedTestRuns(db) {
   const box = await testBox(db);
   if (!box) return [];
   const runs = await db.query("SELECT tag,started_at,last_seen_at FROM company_os_release_runs WHERE tenant_id=$1 AND instance_id=$2 ORDER BY started_at DESC", [box.tenant_id, box.instance_id]);
-  const problems = await db.query("SELECT tag FROM company_os_release_problems WHERE tenant_id=$1 AND instance_id=$2", [box.tenant_id, box.instance_id]);
-  const failed = new Set(problems.rows.map((row) => String(row.tag)));
+  const failed = await problemTimes(db, box);
   return runs.rows
-    .filter((row) => !failed.has(String(row.tag)) && ms(row.last_seen_at) - ms(row.started_at) >= TEST_RUN_MS)
+    .filter((row) => !((failed.get(String(row.tag)) ?? -Infinity) >= ms(row.started_at)) && ms(row.last_seen_at) - ms(row.started_at) >= TEST_RUN_MS)
     .map((row) => ({ tag: String(row.tag), startedAt: iso(row.started_at), lastSeenAt: iso(row.last_seen_at) }));
 }
 
@@ -184,10 +193,12 @@ export async function promoteNormalRing(db, input) {
   if (state.held) return state;
   const [candidate] = await qualifiedTestRuns(db);
   if (!candidate || candidate.tag === state.tag) return state;
+  // only a published release, even for the ring's first one (box 2 may run a build from a USB stick)
+  const candidateAt = await input.publishedAt(candidate.tag);
+  if (candidateAt === null) return state;
   if (state.tag) {
-    const candidateAt = await input.publishedAt(candidate.tag);
     const currentAt = await input.publishedAt(state.tag);
-    if (candidateAt === null || (currentAt !== null && candidateAt <= currentAt)) return state;
+    if (currentAt !== null && candidateAt <= currentAt) return state;
   }
   const moved = await db.query(
     "UPDATE company_os_release_ring_state SET tag=$1,set_at=$2,set_by='store' WHERE ring='normal' AND held=false AND coalesce(tag,'')=$3 RETURNING tag",
@@ -216,13 +227,15 @@ export async function waitingFor(db, input) {
   const box = await testBox(db);
   const held = { tag: input.newestTag, after: null, line: WAITING_HELD };
   if (state.held || !box) return held;
-  const problem = await db.query("SELECT 1 FROM company_os_release_problems WHERE tenant_id=$1 AND instance_id=$2 AND tag=$3", [box.tenant_id, box.instance_id, input.newestTag]);
-  if (problem.rowCount) return held;
+  const problem = (await problemTimes(db, box)).get(input.newestTag);
   const open = await db.query("SELECT tag,started_at FROM company_os_release_runs WHERE tenant_id=$1 AND instance_id=$2 AND ended_at IS NULL", [box.tenant_id, box.instance_id]);
-  const run = open.rows[0];
-  if (run && run.tag === input.newestTag) {
+  const run = open.rows[0]?.tag === input.newestTag ? open.rows[0] : null;
+  if (problem !== undefined && (!run || problem >= ms(run.started_at))) return held;
+  if (run) {
     const after = new Date(ms(run.started_at) + TEST_RUN_MS).toISOString();
     if (ms(after) > input.now.getTime()) return { tag: input.newestTag, after, line: WAITING_DATED.replace("{date}", waitingDate(after)) };
+    // the day has passed; the ring moves once the test box confirms it at its next report
+    return { tag: input.newestTag, after: null, line: WAITING_SOON };
   }
   return { tag: input.newestTag, after: null, line: WAITING_UNDATED };
 }
@@ -274,10 +287,14 @@ export async function holdNormalRing(db, input) {
 }
 
 /**
- * Gives the normal ring the named release now and ends a hold. The release must be a published
- * truchsess-iso release; the store checks it with GitHub when a box next asks.
+ * Gives the normal ring the named release now and ends a hold, or, with ``hold``, keeps the ring
+ * held on it (to take the ring back to an older release: without the hold it would move forward
+ * again to box 2's newest tested release). A mistyped tag would make every normal-ring box's check
+ * fail (and an update tool from before UR1 then asks GitHub), so the tag must be one the test box
+ * reported running, the ring's own, or the stable pin, unless ``unreported`` says the
+ * administrator checked it (the store has no GitHub token here).
  * @param {Db} db
- * @param {{ tag: unknown; administrator: unknown; reason?: unknown; now: Date }} input
+ * @param {{ tag: unknown; administrator: unknown; reason?: unknown; hold?: boolean; unreported?: boolean; now: Date }} input
  */
 export async function releaseNow(db, input) {
   const tag = releaseTag(input.tag);
@@ -285,13 +302,20 @@ export async function releaseNow(db, input) {
   const why = reason(input.reason);
   await ensureNormalRing(db);
   const state = await normalRing(db);
+  if (!input.unreported && tag !== state.tag) {
+    const box = await testBox(db);
+    const ran = box ? await db.query("SELECT 1 FROM company_os_release_runs WHERE tenant_id=$1 AND instance_id=$2 AND tag=$3 LIMIT 1", [box.tenant_id, box.instance_id, tag]) : { rowCount: 0 };
+    const pin = await db.query("SELECT 1 FROM company_os_release_channels WHERE channel='stable' AND pinned_tag=$1", [tag]);
+    if (!ran.rowCount && !pin.rowCount) throw new RingError(`release_not_reported_by_test_box:${tag}`, 409);
+  }
+  const hold = input.hold === true;
   await db.query(
-    "UPDATE company_os_release_ring_state SET tag=$1,set_at=$2,set_by=$3,held=false,held_at=NULL,held_by=NULL,hold_reason=NULL WHERE ring='normal'",
-    [tag, input.now, admin],
+    "UPDATE company_os_release_ring_state SET tag=$1,set_at=$2,set_by=$3,held=$4,held_at=$5,held_by=$6,hold_reason=$7 WHERE ring='normal'",
+    [tag, input.now, admin, hold, hold ? input.now : null, hold ? admin : null, hold ? why : null],
   );
   await auditRelease(db, {
     action: "release-now", tag, administrator: admin, now: input.now,
-    detail: [`before: ${state.tag ?? "none"}`, state.held ? "the hold ended" : null, why].filter(Boolean).join("; "),
+    detail: [`before: ${state.tag ?? "none"}`, hold ? "held on it" : state.held ? "the hold ended" : null, input.unreported ? "not reported by the test box" : null, why].filter(Boolean).join("; "),
   });
   return normalRing(db);
 }
