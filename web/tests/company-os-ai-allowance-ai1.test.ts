@@ -1583,6 +1583,21 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(HASH)).toEqual(before);
   });
 
+  it("round 10 review: a box whose contract ends within the half hour is offered no top-up; the stop fires neither at 23:29 nor for a plan followed by a new one", async () => {
+    await assign(appliance.instanceId, { endsOn: "2026-12-31" });
+    await register();
+    await ledger();
+    await sync();
+    vi.setSystemTime(new Date("2026-12-31T23:29:00.000Z"));
+    expect(await sync()).toMatchObject({ state: "unchanged" });
+    vi.setSystemTime(new Date("2026-12-31T23:47:00.000Z"));
+    expect((await plan()).aiAllowance.topUp).toBeNull();
+    expect((await topUp(2000)).status).toBe(409);
+    // the same box with a new plan from January: nothing stops
+    await assignPlan(holder.pool, { tenantId, instanceId: appliance.instanceId, planId: PLAN, startsOn: "2027-01-01", administrator: ADMIN, now: new Date("2026-12-31T20:00:00.000Z") });
+    expect(await sync()).toMatchObject({ state: "unchanged" });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

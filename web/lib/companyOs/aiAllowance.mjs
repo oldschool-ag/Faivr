@@ -8,8 +8,9 @@
 //   balance yet keeps the monthly key below and is offered no top-up.
 // - The hard stop is OpenRouter's limit on the box's own key (no reset on the ledger; else monthly). The store keeps
 //   only the key's hash (registered by an administrator) and sets the limit to the allowance: when a box
-//   tops up, and once a day for every registered box (the day's sync also repairs a limit that a failed
-//   commit, or a hand at OpenRouter, left different).
+//   tops up, and twice a day for every registered box, at 00:17 and 23:47 UTC (the sync also repairs a
+//   limit that a failed commit, or a hand at OpenRouter, left different; the evening run stops the key of a
+//   contract that ends with the month, before OpenRouter's monthly reset).
 // - A box's administrator tops up inside the box: an amount the plan offers, at most the plan's cap per
 //   month without Old School's yes; the francs go on the month's invoice at the plan's top-up rate. The
 //   invoice line, the record and the new limit are one step: if OpenRouter refuses the limit, nothing is
@@ -358,6 +359,13 @@ const MICRO_PER_CENT = 10_000;
 /** How close to a month change the evening run stops the keys of contracts that end with it. */
 const ENDING_WINDOW_MS = 30 * 60 * 1000;
 
+/** Whether the next month starts within the window and the box's plan holds no day of it (Codex security P2, round 10). */
+async function endingSoon(db, tenantId, instanceId, now) {
+  const soon = currentMonth(new Date(now.getTime() + ENDING_WINDOW_MS));
+  if (soon === currentMonth(now)) return false;
+  return !(await planInMonth(db, tenantId, instanceId, parseMonth(soon)));
+}
+
 /**
  * AI1 ledger: what a month gives a box, in micro-dollars: its workflows' allowance (each whole; it does not
  * carry over) and the month's top-ups (they carry over until used). Nothing for a month without a plan.
@@ -550,8 +558,7 @@ export async function syncAiLimit(db, input) {
   // plan holds no day of the next month has its key stopped now, before OpenRouter's monthly reset at 00:00
   // gives a monthly key a fresh month: a monthly key to 0, a ledger key at its usage. The month change's sync
   // then settles the ledger and records the lapse as before
-  const soon = currentMonth(new Date(now.getTime() + ENDING_WINDOW_MS));
-  if (allowance.hasPlan && soon !== currentMonth(now) && !(await planInMonth(db, input.tenantId, input.instanceId, parseMonth(soon)))) {
+  if (allowance.hasPlan && (await endingSoon(db, input.tenantId, input.instanceId, now))) {
     const hash = key.rows[0].key_hash;
     const remote = await input.openrouter.get(hash);
     const ledgerKey = Boolean(key.rows[0].ledger_since);
@@ -672,6 +679,9 @@ export async function topUpOffer(db, input) {
   const key = await db.query("SELECT 1 FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 AND ledger_since IS NOT NULL", [input.tenantId, input.instanceId]);
   const plan = key.rowCount ? await planInMonth(db, input.tenantId, input.instanceId, month) : null;
   if (!plan || !(Number(plan.top_up_usd_cents_per_chf) > 0)) return null;
+  // round 10 review: no top-up in the last half hour of a contract (the evening run has stopped the key; it
+  // would lapse minutes later)
+  if (await endingSoon(db, input.tenantId, input.instanceId, now)) return null;
   const bought = await db.query("SELECT coalesce(sum(amount_cents),0) AS cents FROM company_os_ai_top_ups WHERE tenant_id=$1 AND instance_id=$2 AND invoice_month=$3", [input.tenantId, input.instanceId, month.start.toISOString().slice(0, 10)]);
   const left = Math.max(0, Number(plan.top_up_cap_cents) - Number(bought.rows[0].cents));
   const rate = Number(plan.top_up_usd_cents_per_chf);

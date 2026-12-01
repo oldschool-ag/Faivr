@@ -9,8 +9,9 @@ function authorized(request: NextRequest) {
 }
 
 /**
- * AI1: once a day, every registered box key's limit is set to the box's allowance this month (the
- * new month's allowance on the 1st, a repair after a failed or hand-made change). Counts only: no
+ * AI1: twice a day (00:17 and 23:47 UTC), every registered box key's limit is set to the box's allowance
+ * this month (the new month's allowance on the 1st, a repair after a failed or hand-made change); the
+ * evening run on a month's last day stops the key of a contract that ends with the month. Counts only: no
  * box, key or amount in the answer.
  */
 export async function GET(request: NextRequest) {
