@@ -10,6 +10,7 @@ import { enrol, } from "@/app/api/company-os/v1/storeHandlers";
 import { createStoreDb, ed25519Pair, signedRequest, type Appliance } from "./helpers/companyOsStoreDb";
 import { issueEnrolmentCode } from "@/lib/companyOs/privateStore";
 import { resetTruchsessReleaseCacheForTests, signedUrlExpiry } from "@/lib/companyOs/truchsessReleases";
+import { releaseNow } from "@/lib/companyOs/releaseRings.mjs";
 
 const tag = "truchsess-iso-2026.10.11";
 const assetApi = "https://api.github.com/repos/oldschool-ag/truchsess/releases/assets/42";
@@ -105,6 +106,8 @@ describe("latest Truchsess release", () => {
     const enrolled = await body(response);
     appliance.instanceId = enrolled.instanceId as string;
     appliance.keyId = enrolled.keyId as string;
+    // UR1: these tests cover the newest release's assets, which is what the test ring gets
+    await holder.pool.query("INSERT INTO company_os_release_test_box(slot,tenant_id,instance_id,set_by) VALUES('test',$1,$2,'test')", [appliance.tenantId, appliance.instanceId]);
   });
 
   afterEach(async () => {
@@ -203,6 +206,19 @@ describe("latest Truchsess release", () => {
     expect(((await body(response)).assets as Array<{ name: string }>).some(asset => asset.name.endsWith(".release.json"))).toBe(false);
     expect(error).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(expect.stringContaining(tag));
+  });
+
+  it("gives a normal-ring box the same checked assets for its ring's release (UR1)", async () => {
+    const fromTestRing = await body(await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable")));
+    await holder.pool.query("DELETE FROM company_os_release_test_box");
+    await releaseNow(holder.pool, { tag, administrator: "the CEO", unreported: true, now: new Date() });
+    const response = await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
+    const fromNormalRing = await body(response);
+    expect(response.status).toBe(200);
+    expect([fromNormalRing.ring, fromNormalRing.tag, fromNormalRing.waiting]).toEqual(["normal", tag, null]);
+    const names = (answer: Record<string, unknown>) => (answer.assets as Array<{ name: string; sha256: string; size: number }>).map(asset => [asset.name, asset.sha256, asset.size]);
+    expect(names(fromNormalRing)).toEqual(names(fromTestRing));
+    expect(JSON.stringify(fromNormalRing)).not.toContain("truchsess.iso");
   });
 
   it("denies a box without a release entitlement", async () => {
