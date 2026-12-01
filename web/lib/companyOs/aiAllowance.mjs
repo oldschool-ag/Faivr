@@ -214,7 +214,7 @@ async function retire(db, hash, tenantId, instanceId, admin, now, carry) {
  * Takes a box's key off the store (a re-enrolled box, a box given back). The key is stopped (limit 0)
  * by the day's sync, unless it is registered again first (for the box's new id).
  * @param {Db} db
- * @param {{ tenantId: unknown; instanceId: unknown; administrator: unknown; now?: Date; openrouter?: any }} input
+ * @param {{ tenantId: unknown; instanceId: unknown; administrator: unknown; now?: Date; openrouter?: any; revoke?: boolean }} input
  */
 export async function unregisterAiKey(db, input) {
   const tenantId = boxId(input.tenantId, "tenant");
