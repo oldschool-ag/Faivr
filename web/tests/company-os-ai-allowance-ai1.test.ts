@@ -1446,6 +1446,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
     vi.setSystemTime(new Date("2027-01-01T08:00:00.000Z"));
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
+    expect((await auditOf("ai_key_stopped")).at(-1)).toMatchObject({ ledger: true, periodMonth: "2026-12" });
     const NEW = "box1laterkey0123456789ab";
     remote.set(NEW, { limit: 5, limit_reset: null });
     await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
@@ -1468,6 +1469,20 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     const NEW = "box1laterkey0123456789ab";
     remote.set(NEW, { limit: 5, limit_reset: null });
     await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
+  });
+
+  it("round 8 review: a clean stop earlier in the day's run proves the management key, so a later 404 is taken as deleted", async () => {
+    // a returned box whose key still reads, taken off first; then this box's key, deleted at OpenRouter
+    const other = await otherBox();
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: other, administrator: ADMIN, openrouter: openRouterKeys() });
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    vi.setSystemTime(new Date(Date.now() + 60_000));
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    remote.delete(HASH);
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ set: 0, unchanged: 0, retired: 2, failed: 0 });
   });
 
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {

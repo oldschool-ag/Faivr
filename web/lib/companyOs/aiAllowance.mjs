@@ -597,7 +597,7 @@ export async function syncAllAiLimits(pool, input) {
   const listClient = await pool.connect();
   let retired;
   try {
-    retired = (await listClient.query("SELECT key_hash FROM company_os_retired_ai_keys WHERE stopped_at IS NULL")).rows;
+    retired = (await listClient.query("SELECT key_hash FROM company_os_retired_ai_keys WHERE stopped_at IS NULL ORDER BY retired_at, key_hash")).rows;
   } finally {
     listClient.release();
   }
