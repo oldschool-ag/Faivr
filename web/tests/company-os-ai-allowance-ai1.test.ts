@@ -1228,6 +1228,33 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(NEW)).toEqual({ limit: 30 + 40, limit_reset: null });
   });
 
+  it("Codex P2 (round 8): a key replaced after the box switched to the ledger but before its first ledger sync counts this month's use", async () => {
+    await assign();
+    await register();
+    await sync(); // still monthly
+    usage.set(HASH, 30);
+    monthly.set(HASH, 30); // the month's USD 30 used
+    await ledger(); // switched, not yet synced
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    await sync();
+    expect(remote.get(NEW)).toEqual({ limit: 0, limit_reset: null });
+  });
+
+  it("state table: a key switched to the ledger, never synced there, and deleted at OpenRouter is replaced (no stored reading: nothing counted)", async () => {
+    await assign();
+    await register();
+    await sync();
+    await ledger();
+    remote.delete(HASH);
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    await sync();
+    expect(remote.get(NEW)).toEqual({ limit: 30, limit_reset: null });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

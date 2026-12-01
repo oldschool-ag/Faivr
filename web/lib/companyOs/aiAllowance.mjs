@@ -135,7 +135,9 @@ export async function registerAiKey(db, input) {
   let oldDeleted = false;
   if (previous.rowCount && previous.rows[0].key_hash !== hash) {
     const old = previous.rows[0];
-    if (old.ledger_since && old.period_month && old.usage_snapshot_micro !== null && old.usage_snapshot_micro !== undefined) {
+    // Codex P2 (round 8): also a key the box switched to the ledger but has not synced yet: its first
+    // reading counts what it used this month (ledgerState's first-sync step)
+    if (old.ledger_since) {
       // Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month:
       // the old key's spend in the period is read and counted against the new key from its first use, so
       // the new key never gets a fresh month (both keys are read; needs the management key)
@@ -361,7 +363,8 @@ async function readKey(openrouter, hash, stored) {
     return { ...(await openrouter.get(hash)), deleted: false };
   } catch (error) {
     if (!stored || !(error && error.status === 404)) throw error;
-    return { limitMicro: null, usageMicro: stored.usageMicro, usageMonthlyMicro: null, limitReset: null, deleted: true };
+    // without a stored reading (never synced on the ledger) nothing is counted as used this month
+    return { limitMicro: null, usageMicro: stored.usageMicro, usageMonthlyMicro: stored.usageMicro === 0 ? 0 : null, limitReset: null, deleted: true };
   }
 }
 
@@ -402,7 +405,7 @@ async function settledBalance(db, key, input) {
  */
 async function ledgerState(db, key, input) {
   const current = currentMonth(input.now);
-  const remote = await readKey(input.openrouter, key.key_hash, input.deletedOk && ledgerRow(key) ? { usageMicro: Number(key.usage_snapshot_micro) } : null);
+  const remote = await readKey(input.openrouter, key.key_hash, input.deletedOk ? { usageMicro: ledgerRow(key) ? Number(key.usage_snapshot_micro) : 0 } : null);
   if (remote.usageMicro === null) throw new OrderError("openrouter_usage_missing", 502);
   let period = monthLabelOf(key.period_month);
   let snapshot = key.usage_snapshot_micro === null || key.usage_snapshot_micro === undefined ? null : Number(key.usage_snapshot_micro);
