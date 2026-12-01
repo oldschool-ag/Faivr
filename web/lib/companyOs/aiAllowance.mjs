@@ -108,6 +108,15 @@ export async function registerAiKey(db, input) {
   const waiting = (await db.query("SELECT tenant_id,instance_id,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash])).rows[0];
   const otherBoxLedger = (row) => Boolean(row && ledgerRow(row) && (String(row.tenant_id) !== tenantId || String(row.instance_id) !== instanceId));
   if (otherBoxLedger(waiting) && (!input.openrouter || input.openrouter.configured === false)) throw new OrderError("ai_key_settle_needs_management_key", 409);
+  // round 4 review: a ledger key waiting to be stopped carries a month that only a box without a key can
+  // take on: one with a key of its own would drop it (and its balance, with no record of a lapse)
+  const otherKey = previous.rowCount && previous.rows[0].key_hash !== hash;
+  if (waiting && ledgerRow(waiting) && otherKey) throw new OrderError("ai_key_box_has_key", 409);
+  // round 4 review: a box whose own ledger key waits to be stopped takes no other key: the new key would
+  // start a fresh month while the waiting one's top-ups lapse. Register the waiting key again, then the
+  // new one as its replacement (the box's month goes on)
+  const ownWaiting = await db.query("SELECT ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE tenant_id=$1 AND instance_id=$2 AND key_hash<>$3 AND stopped_at IS NULL", [tenantId, instanceId, hash]);
+  if (ownWaiting.rows.some(ledgerRow)) throw new OrderError("ai_key_waiting_for_this_box", 409);
   let replaced = null;
   if (previous.rowCount && previous.rows[0].key_hash !== hash) {
     const old = previous.rows[0];
@@ -260,24 +269,17 @@ function ledgerRow(row) {
 }
 
 /**
- * What a retired ledger key's box has left now (Codex P2, round 4): its period's spend up to now paid from
- * the allowances of the period's months up to this one first, then from the balance carried in plus those
- * months' top-ups (as at a month change; months the sync missed are added up, as accepted). Reads the key.
+ * What a retired ledger key's box has left now (Codex P2, round 4): the key's spend since its period
+ * started, paid from that period's allowance first, then from the balance carried in plus that month's
+ * top-ups. Only the period's own month counts (round 4 review): a retired key's limit is never raised
+ * again, so a later month's allowance never reached it. Reads the key.
  * @param {Db} db
  */
 async function settledBalance(db, key, input) {
   const remote = await input.openrouter.get(key.key_hash);
   if (remote.usageMicro === null) throw new OrderError("openrouter_usage_missing", 502);
   const current = currentMonth(input.now);
-  const from = monthLabelOf(key.period_month) ?? current;
-  const months = from < current ? [...monthsBetween(from, current), current] : [current];
-  let allowanceMicro = 0;
-  let topUpMicro = 0;
-  for (const month of months) {
-    const parts = await monthParts(db, input.tenantId, input.instanceId, month);
-    allowanceMicro += parts.allowanceMicro;
-    topUpMicro += parts.topUpMicro;
-  }
+  const { allowanceMicro, topUpMicro } = await monthParts(db, input.tenantId, input.instanceId, monthLabelOf(key.period_month) ?? current);
   const spent = Math.max(0, remote.usageMicro - Number(key.usage_snapshot_micro));
   const balanceMicro = Math.max(0, Number(key.balance_micro ?? 0) + topUpMicro - Math.max(0, spent - allowanceMicro));
   return { balanceMicro, usageMicro: remote.usageMicro, period: current };
