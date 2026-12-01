@@ -29,7 +29,7 @@ export class OrderError extends Error {
 /** The name of the administrator on an audit line: required, one line, no more than 200 characters. */
 export function administrator(value) {
   const name = typeof value === "string" ? value.trim() : "";
-  if (!name || name.length > 200 || /[\r\n\t]/.test(name)) throw new OrderError("administrator_required", 400);
+  if (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name)) throw new OrderError("administrator_required", 400);
   return name;
 }
 

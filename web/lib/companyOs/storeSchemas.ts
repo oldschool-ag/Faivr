@@ -45,4 +45,12 @@ export const storeCancelSchema = z.object({
   subscriptionId: uuidSchema,
 }).strict();
 
+/** AI1: a top-up the box's administrator chose (an amount the plan offers, in CHF cents). */
+export const storeAiTopUpSchema = z.object({
+  ...envelope,
+  amountChfCents: z.number().int().min(100).max(1_000_000),
+  // no control characters at all (a NUL would pass the checks and fail only at the database)
+  requestedBy: z.string().trim().min(1).max(200).regex(/^[^\u0000-\u001f\u007f]+$/),
+}).strict();
+
 export type EnrolmentRequest = z.infer<typeof enrolmentRequestSchema>;

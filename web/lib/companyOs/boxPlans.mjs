@@ -28,6 +28,13 @@ const ITEM_TEXT = { ai_top_up: "AI top-up", ai_use_above_allowance: "AI use abov
 const MARKS = { test: "test", "old-school": "old_school" };
 const MARK_TEXT = { test: "test box", old_school: "Old School's own box" };
 
+/** AI1: a list of amounts in cents as the driver gives an integer[] column (an array, or its text form). */
+export function centsList(value) {
+  if (Array.isArray(value)) return value.map(Number);
+  if (typeof value === "string") return value.replace(/[{}\s]/g, "").split(",").filter(Boolean).map(Number);
+  return [];
+}
+
 /** An amount in francs as typed ("12", "12.50") into minor units; never more than two decimals. */
 export function parseChf(value, field) {
   const text = String(value ?? "").trim();
@@ -62,7 +69,7 @@ function dayStart(value) {
 }
 
 /** Whole days of [start, stop) inside the month (stop null: open). */
-function daysWithin(month, start, stop) {
+export function daysWithin(month, start, stop) {
   const from = Math.max(dayStart(start), month.start.getTime());
   const to = Math.min(stop === null ? month.end.getTime() : dayStart(stop), month.end.getTime());
   return Math.max(0, Math.round((to - from) / DAY_MS));
@@ -105,7 +112,7 @@ function parsePercent(value, field) {
  * `earlyBirdCustomers`; `topUpUsdPerChf` is the USD allowance one CHF of a top-up buys.
  *
  * @param {{ query: Function }} client
- * @param {{ id: string; name: string; boxChf: string; earlyBirdCustomers: number; earlyBirdPercent: string; earlyBirdNote?: string | null; topUpUsdPerChf: string; currency?: string; pricesExcludeVat: boolean; freeMonths: number; includes: string[]; administrator: string }} input
+ * @param {{ id: string; name: string; boxChf: string; earlyBirdCustomers: number; earlyBirdPercent: string; earlyBirdNote?: string | null; topUpUsdPerChf: string; topUpChoicesChf?: string | null; topUpCapChf?: string | null; currency?: string; pricesExcludeVat: boolean; freeMonths: number; includes: string[]; administrator: string }} input
  */
 export async function definePlan(client, input) {
   const admin = administrator(input.administrator);
@@ -132,7 +139,20 @@ export async function definePlan(client, input) {
     "INSERT INTO company_os_plans(id,name,currency,prices_exclude_vat,box_price_cents,early_bird_customers,early_bird_discount_bp,early_bird_note,top_up_usd_cents_per_chf,free_months,includes,status,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'active',$12) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,currency=EXCLUDED.currency,prices_exclude_vat=EXCLUDED.prices_exclude_vat,box_price_cents=EXCLUDED.box_price_cents,early_bird_customers=EXCLUDED.early_bird_customers,early_bird_discount_bp=EXCLUDED.early_bird_discount_bp,early_bird_note=EXCLUDED.early_bird_note,top_up_usd_cents_per_chf=EXCLUDED.top_up_usd_cents_per_chf,free_months=EXCLUDED.free_months,includes=EXCLUDED.includes,status='active',updated_by=EXCLUDED.updated_by,updated_at=now()",
     [input.id, name, currency, input.pricesExcludeVat, boxCents, earlyBirdCustomers, earlyBirdBp, earlyBirdNote, topUpRate, freeMonths, JSON.stringify(includes), admin],
   );
-  const plan = { id: input.id, name, boxPriceCents: boxCents, earlyBird: { customers: earlyBirdCustomers, discountBasisPoints: earlyBirdBp, note: earlyBirdNote }, topUpUsdCentsPerChf: topUpRate, currency, pricesExcludeVat: input.pricesExcludeVat, freeMonths, includes };
+  // AI1: the top-ups a box may buy by itself (amounts in CHF) and the most per month without Old
+  // School's yes; left out, a plan keeps what it has (a new plan offers none until they are set)
+  if (input.topUpChoicesChf !== undefined && input.topUpChoicesChf !== null) {
+    const choices = [...new Set(String(input.topUpChoicesChf).split(",").map((item) => parseChf(item.trim(), "top_up_choice")))].sort((a, b) => a - b);
+    if (!choices.length || choices.length > 6 || choices.some((cents) => cents <= 0)) throw new OrderError("top_up_choices_invalid", 400);
+    await client.query("UPDATE company_os_plans SET top_up_choices_cents=$2 WHERE id=$1", [input.id, choices]);
+  }
+  if (input.topUpCapChf !== undefined && input.topUpCapChf !== null) {
+    const cap = parseChf(input.topUpCapChf, "top_up_cap");
+    await client.query("UPDATE company_os_plans SET top_up_cap_cents=$2 WHERE id=$1", [input.id, cap]);
+  }
+  const terms = (await client.query("SELECT top_up_choices_cents,top_up_cap_cents FROM company_os_plans WHERE id=$1", [input.id])).rows[0];
+  const plan = { id: input.id, name, boxPriceCents: boxCents, earlyBird: { customers: earlyBirdCustomers, discountBasisPoints: earlyBirdBp, note: earlyBirdNote }, topUpUsdCentsPerChf: topUpRate,
+    topUpChoicesChfCents: centsList(terms?.top_up_choices_cents), topUpCapChfCents: Number(terms?.top_up_cap_cents ?? 0), currency, pricesExcludeVat: input.pricesExcludeVat, freeMonths, includes };
   await planAudit(client, "plan_defined", admin, plan, { planId: input.id });
   return plan;
 }
@@ -437,7 +457,7 @@ export async function planList(client) {
     out.push({
       id: plan.id, name: plan.name, currency: plan.currency, pricesExcludeVat: plan.prices_exclude_vat, boxPriceCents: Number(plan.box_price_cents), freeMonths: plan.free_months,
       earlyBird: { customers: Number(plan.early_bird_customers), discountBasisPoints: Number(plan.early_bird_discount_bp), note: plan.early_bird_note ?? null },
-      topUpUsdCentsPerChf: Number(plan.top_up_usd_cents_per_chf), includes: plan.includes, status: plan.status,
+      topUpUsdCentsPerChf: Number(plan.top_up_usd_cents_per_chf), topUpChoicesChfCents: centsList(plan.top_up_choices_cents), topUpCapChfCents: Number(plan.top_up_cap_cents ?? 0), includes: plan.includes, status: plan.status,
       workflows: functions.filter((row) => row.plan_id === plan.id).map((row) => row.bundle_id),
       payingCustomers: customers.boxes.size, nextCustomerNumber: next, nextCustomerGetsEarlyBird: earlyBirdFree(customers, plan),
       earlyBirdsHeld: customers.earlyBirds,
@@ -469,8 +489,9 @@ function vatText(plan) {
  * line is billed for the days it ran when that is only part of the month (price x days / days in
  * the month, rounded to the cent); a workflow or agent on a plan follows the plan's days and stops
  * with it. Free months (if a plan has any) count from the month the plan starts and cover that
- * plan's lines. Workflows and top-ups carry the USD allowance they give (`allowanceUsdCents`, for
- * the box to enforce; never shown or printed). Subscriptions billed by a provider (Polar) are not
+ * plan's lines. Workflows and top-ups carry the USD allowance they give (`allowanceUsdCents` for their days;
+ * `monthAllowanceUsdCents` the whole month's, once per workflow copy, which the box enforces; both
+ * never shown or printed). Subscriptions billed by a provider (Polar) are not
  * here. A box an administrator marked (test, Old School's own) is listed with `invoiced: false`.
  *
  * @param {{ query: Function }} client
@@ -553,6 +574,7 @@ export async function invoiceLines(client, input) {
     // the days its plan ran, and the days after its plan ended (not billed: the plan's end ends what
     // rides on it); workflows first, then agents, each by name
     const segments = [];
+    const allowanceGiven = new Set();
     const ordered = [...box.subscriptions].sort((a, b) => (a.kind === "workflow" ? 0 : 1) - (b.kind === "workflow" ? 0 : 1) || String(a.billing_description).localeCompare(String(b.billing_description)) || a.start - b.start || String(a.id).localeCompare(String(b.id)));
     for (const row of ordered) {
       const linked = row.box_plan_id ? anyPlanById.get(row.box_plan_id) : null;
@@ -563,17 +585,24 @@ export async function invoiceLines(client, input) {
       const offTo = linked ? (row.stop === null ? planStart : Math.min(row.stop, planStart)) : row.stop;
       const offPlan = linked ? daysWithin(month, row.start, offTo) : row.days;
       const allowance = row.kind === "agent" ? 0 : Number(row.allowance_usd_cents ?? 0);
+      // AI1 (supervisor, 30 Nov: Q3): the box's AI allowance is the workflow's whole monthly allowance in
+      // any month it runs, also the first; the invoice still counts the days.
+      // Once per workflow copy in the month: a change of plan or an end and a new grant of the same
+      // workflow in one month gives its allowance once (review, 30 Nov).
+      const copy = `${row.bundle_id}/${row.copy_number ?? 1}`;
+      let fullAllowance = row.kind === "workflow" && !allowanceGiven.has(copy) ? allowance : 0;
+      const allowanceOnce = () => { const value = fullAllowance; fullAllowance = 0; if (value > 0) allowanceGiven.add(copy); return value; };
       if (onPlan > 0) {
         const free = freeNoteOf.get(plan.id);
         const price = free ? 0 : forDays(Number(row.invoice_monthly_cents ?? row.monthly_price_cents), onPlan, total);
         charge(price, plan.id);
-        add(row.kind, row.billing_description, price, notes(free, daysNote(onPlan)), row.kind === "workflow" ? { allowanceUsdCents: forDays(allowance, onPlan, total) } : {});
+        add(row.kind, row.billing_description, price, notes(free, daysNote(onPlan)), row.kind === "workflow" ? { allowanceUsdCents: forDays(allowance, onPlan, total), monthAllowanceUsdCents: allowanceOnce() } : {});
         segments.push({ row, plan, from: onFrom, stop: row.stop, free });
       }
       if (offPlan > 0) {
         const price = forDays(Number(row.pre_plan_monthly_cents ?? row.invoice_monthly_cents ?? row.monthly_price_cents), offPlan, total);
         charge(price, null);
-        add(row.kind, row.billing_description, price, daysNote(offPlan), row.kind === "workflow" ? { allowanceUsdCents: forDays(allowance, offPlan, total) } : {});
+        add(row.kind, row.billing_description, price, daysNote(offPlan), row.kind === "workflow" ? { allowanceUsdCents: forDays(allowance, offPlan, total), monthAllowanceUsdCents: allowanceOnce() } : {});
       }
     }
     // the early bird: each day, the discount goes to the first workflow on the plan that runs that
@@ -602,7 +631,7 @@ export async function invoiceLines(client, input) {
     for (const item of box.items) {
       // a one-time line follows the VAT basis of the plan it was added under
       charge(Number(item.amount_cents), anyPlanById.has(item.box_plan_id) ? item.box_plan_id : latest?.id ?? null);
-      add(item.kind, item.description, Number(item.amount_cents), "one-time", item.allowance_usd_cents !== null && item.allowance_usd_cents !== undefined ? { allowanceUsdCents: Number(item.allowance_usd_cents) } : {});
+      add(item.kind, item.description, Number(item.amount_cents), "one-time", item.allowance_usd_cents !== null && item.allowance_usd_cents !== undefined ? { allowanceUsdCents: Number(item.allowance_usd_cents), monthAllowanceUsdCents: Number(item.allowance_usd_cents) } : {});
     }
     // net, VAT and total: prices before VAT get the VAT on top; prices with VAT have it taken out
     if (vatBasisPoints === null) {
@@ -632,6 +661,15 @@ function csvCell(value) {
 }
 
 /** The lines as CSV, one row per line, amounts in francs with two decimals; marked boxes only when asked. */
+/**
+ * AI1: a box's AI allowance for the month in USD cents: each workflow's whole monthly allowance (once,
+ * also in its first month) and the month's top-ups. The invoice counts days; the allowance does not.
+ * @param {Array<{ monthAllowanceUsdCents?: number }>} lines one box's lines of one month (invoiceLines)
+ */
+export function monthAllowanceUsdCents(lines) {
+  return lines.reduce((sum, line) => sum + Number(line.monthAllowanceUsdCents ?? 0), 0);
+}
+
 export function invoiceCsv(lines, options = {}) {
   const rows = [CSV_COLUMNS.join(",")];
   for (const line of lines.filter((item) => item.invoiced || options.includeNotInvoiced)) {
@@ -645,7 +683,7 @@ export function invoiceCsv(lines, options = {}) {
 /**
  * What the box shows on its Plan and costs page: its plan's terms and the month's lines (the same
  * ones Old School invoices), and the AI allowance the box enforces this month: the USD allowance of
- * its workflows for their days plus top-ups. Amounts the box shows are in CHF; the USD allowance is
+ * its workflows (each whole, every month it runs) plus top-ups. Amounts the box shows are in CHF; the USD allowance is
  * for enforcing only (the box pauses AI work when it is used up) and is never shown.
  */
 export async function boxPlanView(client, input) {
@@ -666,10 +704,11 @@ export async function boxPlanView(client, input) {
     allowanceLines = await invoiceLines(client, { month, tenantId: input.tenantId, instanceId: input.instanceId, withoutTotals: true });
   }
   const aiAllowance = {
-    usdCents: allowanceLines.reduce((sum, line) => sum + Number(line.allowanceUsdCents ?? 0), 0),
+    // AI1: the whole monthly allowance of each workflow that runs this month, plus the month's top-ups
+    usdCents: monthAllowanceUsdCents(allowanceLines),
     topUpChfCents: allowanceLines.filter((line) => line.line === "ai_top_up").reduce((sum, line) => sum + Number(line.amountCents), 0),
   };
-  const shown = lines.map(({ tenantId: _tenant, instanceId: _instance, allowanceUsdCents: _usd, ...line }) => line);
+  const shown = lines.map(({ tenantId: _tenant, instanceId: _instance, allowanceUsdCents: _usd, monthAllowanceUsdCents: _month, ...line }) => line);
   const workflowIds = plan ? (Array.isArray(plan.included_bundles) ? plan.included_bundles : (await client.query("SELECT bundle_id FROM company_os_plan_functions WHERE plan_id=$1", [plan.plan_id])).rows.map((row) => row.bundle_id)) : [];
   const workflows = workflowIds.length ? (await client.query("SELECT id,name,kind FROM company_os_function_bundles ORDER BY name")).rows.filter((row) => workflowIds.includes(row.id)).map((row) => ({ bundleId: row.id, name: row.name, kind: row.kind })) : [];
   return {

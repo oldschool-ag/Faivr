@@ -7,7 +7,7 @@ const holder = vi.hoisted(() => ({ pool: null as unknown as import("pg").Pool })
 vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 
 import { addPackageToBundle, enrolPublisher, issueEnrolmentCode, upsertBundle } from "@/lib/companyOs/privateStore";
-import { addInvoiceLine, assignPlan, definePlan, endPlan, invoiceCsv, invoiceLines, markBox, planList, setBundleKind, setPlanFunction, setVatRate } from "@/lib/companyOs/boxPlans.mjs";
+import { monthAllowanceUsdCents, addInvoiceLine, assignPlan, definePlan, endPlan, invoiceCsv, invoiceLines, markBox, planList, setBundleKind, setPlanFunction, setVatRate } from "@/lib/companyOs/boxPlans.mjs";
 import { applyDueSubscriptionDates, endSubscriptionByAdmin, grantSubscriptionByOrder } from "@/lib/companyOs/subscriptionOrders.mjs";
 import { keyIdFor, loadEd25519PublicKey } from "@/lib/companyOs/publisherKeys";
 import { enrol, storeInstallations, storePlan } from "@/app/api/company-os/v1/storeHandlers";
@@ -233,14 +233,25 @@ describe("ST1 plans: what Old School invoices per box", () => {
     const body = (await response.json()) as Record<string, unknown>;
     expect(response.status, JSON.stringify(body)).toBe(200);
     expect(body.plan).toEqual({ planId: PLAN, name: PLAN_NAME, ownHardware: false, boxMonthlyCents: 10000, earlyBird: { note: EARLY, percent: 50 }, currency: "chf", pricesExcludeVat: true, freeMonths: 0, includes: INCLUDES, startsAt: "2026-12-01T00:00:00.000Z", endsAt: null, workflows: [{ bundleId: "customers", name: "Customers", kind: "workflow" }] });
-    const invoiced = (await invoiceLines(holder.pool, { month: "2027-01", tenantId, instanceId: appliance.instanceId })).map(({ tenantId: _t, instanceId: _i, allowanceUsdCents: _u, ...line }) => line);
+    const invoiced = (await invoiceLines(holder.pool, { month: "2027-01", tenantId, instanceId: appliance.instanceId })).map(({ tenantId: _t, instanceId: _i, allowanceUsdCents: _u, monthAllowanceUsdCents: _m, ...line }) => line);
     expect(body.lines).toEqual(invoiced);
     expect([body.ready, body.message, body.netCents, body.vatCents, body.totalCents]).toEqual([true, null, 44750, 3625, 48375]);
     // the month's allowance: USD 30 for each of the two workflows and USD 20 from the top-up; the top-ups bought in CHF
-    expect(body.aiAllowance).toEqual({ usdCents: 8000, topUpChfCents: 2000 });
+    // AI1: no key registered, so the store does not hold this box's limit and offers no top-up
+    expect(body.aiAllowance).toEqual({ usdCents: 8000, topUpChfCents: 2000, managed: false, topUp: null, ledger: false, topUpBalanceUsdCents: null });
     expect(JSON.stringify(body.lines)).not.toMatch(/allowanceUsd|usd/i);
     expect(JSON.stringify(body)).not.toContain(tenantId);
     expect((await storePlan(signedRequest(appliance, "GET", "/api/company-os/v1/store/plan?month=2027-13"))).status).toBe(400);
+  });
+
+  it("AI1: gives the box each workflow's whole monthly allowance in its first and its last month; the invoice counts the days", async () => {
+    const { assigned } = await officeBox();
+    const endAt = new Date("2027-02-10T00:00:00.000Z");
+    await endPlan(holder.pool, { boxPlanId: assigned.boxPlanId, graceDays: 14, administrator: ADMIN, reason: "contract ends", now: new Date(endAt.getTime() - 14 * DAY) });
+    const february = await invoiceLines(holder.pool, { month: "2027-02", tenantId, instanceId: appliance.instanceId });
+    expect(february.filter(line => line.line === "workflow").map(line => line.note)).toEqual(["9 of 28 days", "9 of 28 days"]);
+    expect(monthAllowanceUsdCents(february)).toBe(6000);
+    expect(february.reduce((sum, line) => sum + Number(line.allowanceUsdCents ?? 0), 0)).toBeLessThan(6000);
   });
 
   it("ends a plan with its workflows and agent after the grace; the last month is billed by its days, nothing after", async () => {

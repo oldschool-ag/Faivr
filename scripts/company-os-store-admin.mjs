@@ -40,7 +40,11 @@
 //   define-plan       --id truchsess --name "Truchsess box" --box-chf 100 --early-bird-customers 50 --early-bird-percent 50
 //                     --early-bird-note "Early bird" --top-up-usd-per-chf 1 --free-months 0 --prices-exclude-vat yes
 //                     --includes "Setup in our office|..." [--currency chf] --by <admin>
-//                     defines or changes a plan; boxes that already hold the plan keep the terms they got
+//                     [--top-up-choices-chf 20,50,100] [--top-up-cap-chf 200]
+//                     defines or changes a plan; boxes that already hold the plan keep the terms they got (the box
+//                     price, early bird and top-up rate). The top-up choices and cap (AI1) are what a box's administrator
+//                     may buy inside the box each month without Old School's yes; they apply to every box on the plan
+//                     at once. Left out, a plan keeps what it has (a new plan offers none until they are set)
 //   plan-function     --plan <plan> --bundle <workflow or agent> --granted yes|no --by <admin>
 //                     granted with the plan, by order, at its list price (the catalog entry's monthly price)
 //   mark-box          --tenant <uuid> --instance <uuid> --as test|old-school|client --by <admin> [--note "box 1"]
@@ -58,6 +62,24 @@
 //                     per box what to invoice for the month (plan, workflows, add-ons, one-time lines, net, VAT, total), as CSV
 //   plans             the plans, their workflows, price steps, paying customers so far and what the next one pays
 //
+//   AI1 AI allowance: a client box's OpenRouter key has a limit in USD (its workflows' allowances plus the month's
+//   top-ups), which the store sets. Only the key's hash is ever registered, never the key.
+//   register-ai-key   --tenant <uuid> --instance <uuid> --hash <the key's hash from OpenRouter> --by <admin> [--label "box 3"]
+//                     registering a new key for a box takes the old one off and sets it to 0 at once: type the
+//                     OpenRouter management key at a hidden prompt first (not needed for a marked box);
+//                     for a box on the AI ledger the new key goes on with what the box has left this month, which
+//                     needs the OpenRouter management key typed at a hidden prompt
+//   unregister-ai-key --tenant <uuid> --instance <uuid> --by <admin> [--revoke]
+//                     a box on the AI ledger is settled first: type the OpenRouter management key at a hidden prompt
+//                     a re-enrolled box: the key is stopped (limit 0) by the day's sync, unless it is registered
+//                     again first (for the re-enrolled box's new id); a box given back: --revoke stops the key at
+//                     once and records what it had left (needs the management key)
+//   ai-keys           the registered keys: box, label, the limit the store last set and when (no key, no hash);
+//                     limit null: not set yet (the day's sync, or ai-limit-sync, sets it)
+//   ai-limit-sync     --tenant <uuid> --instance <uuid> --by <admin>
+//                     sets that box's key limit now (after an Old School top-up with add-invoice-line, for example); needs
+//                     OPENROUTER_MANAGEMENT_KEY typed at a hidden prompt. The store does this for every box once a day anyway
+//
 // Nothing here touches Polar or Stripe: the CEO creates the product (Polar, sandbox first) or the price (Stripe) in the provider's dashboard
 // and pastes its id. Nothing here touches the chain.
 import { createHash, createPublicKey, randomInt, randomUUID } from "node:crypto";
@@ -65,6 +87,8 @@ import { readFile } from "node:fs/promises";
 import pg from "../web/node_modules/pg/lib/index.js";
 import { assertFunctionLeadAvailable, latestVersionIsFunctionLead } from "./company-os-function-leads.mjs";
 import { endSubscriptionByAdmin, grantSubscriptionByOrder, orderSubscriptions } from "../web/lib/companyOs/subscriptionOrders.mjs";
+import { aiKeys, registerAiKey, syncAiLimit, unregisterAiKey } from "../web/lib/companyOs/aiAllowance.mjs";
+import { openRouterKeys } from "../web/lib/companyOs/openrouterKeys.mjs";
 import { addInvoiceLine, assertCatalogPrices, assignPlan, definePlan, endPlan, invoiceCsv, invoiceLines, markBox, planList, setBundleKind, setPlanFunction, setVatRate } from "../web/lib/companyOs/boxPlans.mjs";
 
 const [command, ...rest] = process.argv.slice(2);
@@ -105,11 +129,14 @@ function enrolmentCode() {
 }
 
 if (!command || !process.env.DATABASE_URL) {
-  console.error("Usage: DATABASE_URL=... node scripts/company-os-store-admin.mjs enrol-publisher|create-bundle|set-price|add-package|remove-package|issue-code|list|grant-by-order|end-subscription|sell-by-order|orders|set-bundle-kind|define-plan|plan-function|mark-box|set-vat-rate|assign-plan|end-plan|add-invoice-line|invoice-csv|plans [options]");
+  console.error("Usage: DATABASE_URL=... node scripts/company-os-store-admin.mjs enrol-publisher|create-bundle|set-price|add-package|remove-package|issue-code|list|grant-by-order|end-subscription|sell-by-order|orders|set-bundle-kind|define-plan|plan-function|mark-box|set-vat-rate|assign-plan|end-plan|add-invoice-line|invoice-csv|plans|register-ai-key|unregister-ai-key|ai-keys|ai-limit-sync [options]");
   process.exit(2);
 }
 
 const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+// round 9 review: a command's answer is printed only once its COMMIT went through
+const printed = [];
+const print = (line) => printed.push(line);
 await client.connect();
 try {
   await client.query("BEGIN");
@@ -121,7 +148,7 @@ try {
       "INSERT INTO company_os_publishers(key_id,public_key,status,publisher_id,name) VALUES($1,$2,'active',$3,$4) ON CONFLICT(key_id) DO UPDATE SET public_key=EXCLUDED.public_key,status='active',publisher_id=EXCLUDED.publisher_id,name=EXCLUDED.name",
       [keyId, normalized, need("publisher-id"), need("name")],
     );
-    console.log(JSON.stringify({ publisherEnrolled: true, keyId, publisherId: options["publisher-id"], name: options.name }));
+    print(JSON.stringify({ publisherEnrolled: true, keyId, publisherId: options["publisher-id"], name: options.name }));
   } else if (command === "create-bundle" || command === "set-price") {
     const id = need("id");
     if (!bundleIdPattern.test(id)) throw new Error("bundle id must be lower-case words joined by hyphens");
@@ -154,7 +181,7 @@ try {
     // ST1: an agent's price never exceeds a workflow's
     await assertCatalogPrices(client);
     const usesStripe = (process.env.FAIVR_BILLING_PROVIDER ?? "polar").trim().toLowerCase() === "stripe";
-    console.log(JSON.stringify({ bundle: row, subscribable: Boolean(usesStripe ? row.stripe_price_id : row.polar_product_id) }));
+    print(JSON.stringify({ bundle: row, subscribable: Boolean(usesStripe ? row.stripe_price_id : row.polar_product_id) }));
   } else if (command === "add-package") {
     const bundle = need("bundle"), modelId = need("model-id");
     if (!modelIdPattern.test(modelId)) throw new Error("model id must be faivr.agent.<slug>");
@@ -165,7 +192,7 @@ try {
     const versions = await client.query("SELECT version,manifest FROM company_os_package_versions WHERE package_id=$1 AND status='published'", [modelId]);
     if (latestVersionIsFunctionLead(versions.rows)) await assertFunctionLeadAvailable(client, bundle, modelId);
     await client.query("INSERT INTO company_os_bundle_packages(bundle_id,package_id) VALUES($1,$2) ON CONFLICT DO NOTHING", [bundle, modelId]);
-    console.log(JSON.stringify({ bundle, modelId, added: true }));
+    print(JSON.stringify({ bundle, modelId, added: true }));
   } else if (command === "remove-package") {
     const bundle = need("bundle"), packageId = need("package");
     if (!modelIdPattern.test(packageId)) throw new Error("package must be faivr.agent.<slug>");
@@ -177,7 +204,7 @@ try {
     if (bundleRow.rows[0].public_listing && Number(count.rows[0].members) <= 1) throw new Error("cannot empty a public bundle");
     await client.query("DELETE FROM company_os_bundle_packages WHERE bundle_id=$1 AND package_id=$2", [bundle, packageId]);
     await client.query("UPDATE company_os_packages SET public_listing=false WHERE id=$1 AND NOT EXISTS (SELECT 1 FROM company_os_bundle_packages bp JOIN company_os_function_bundles b ON b.id=bp.bundle_id WHERE bp.package_id=$1 AND b.public_listing=true)", [packageId]);
-    console.log(JSON.stringify({ bundle, packageId, removed: true }));
+    print(JSON.stringify({ bundle, packageId, removed: true }));
   } else if (command === "issue-code") {
     const label = need("label");
     const tenantId = options.tenant ?? randomUUID();
@@ -189,33 +216,33 @@ try {
       "INSERT INTO company_os_enrolment_codes(code_hash,tenant_id,label,created_by,expires_at,owner_email) VALUES($1,$2,$3,$4,now()+($5::text||' days')::interval,$6)",
       [createHash("sha256").update(code).digest("hex"), tenantId, label, options.by ?? process.env.USER ?? "store-admin", String(days), ownerEmail],
     );
-    console.log(JSON.stringify({ enrolmentCode: code, tenantId, label, expiresInDays: days, ownerEmail, note: "shown once; only the hash is stored" }));
+    print(JSON.stringify({ enrolmentCode: code, tenantId, label, expiresInDays: days, ownerEmail, note: "shown once; only the hash is stored" }));
   } else if (command === "list") {
     const bundles = (await client.query("SELECT b.id,b.name,b.polar_product_id,b.stripe_price_id,b.monthly_price_cents,b.currency,b.status,b.sold_by_order,(SELECT array_agg(package_id ORDER BY package_id) FROM company_os_bundle_packages WHERE bundle_id=b.id) AS packages FROM company_os_function_bundles b ORDER BY b.id")).rows;
     const packages = (await client.query("SELECT p.id,p.name,v.version,v.artifact_sha256,v.publisher_key_id,(SELECT count(*) FROM company_os_package_artifacts a WHERE a.version_id=v.id)::int AS inline_artifacts FROM company_os_packages p JOIN company_os_package_versions v ON v.package_id=p.id AND v.status='published' ORDER BY p.id,v.published_at DESC")).rows;
     const appliances = (await client.query("SELECT tenant_id,instance_id,key_id,label,enrolled_at,last_contact_at,revoked_at FROM company_os_instance_keys ORDER BY enrolled_at NULLS LAST")).rows;
     const subscriptions = (await client.query("SELECT id,tenant_id,instance_id,bundle_id,copy_number,subscription_state,billing_provider,provider_subscription_id,created_at,cancel_effective_at,billing_ends_at,granted_by,admin_ended_by FROM company_os_bundle_subscriptions ORDER BY created_at DESC LIMIT 50")).rows;
     const codes = (await client.query("SELECT label,tenant_id,created_at,expires_at,used_at,instance_id FROM company_os_enrolment_codes ORDER BY created_at DESC LIMIT 50")).rows;
-    console.log(JSON.stringify({ bundles, packages, appliances, subscriptions, enrolmentCodes: codes }, null, 2));
+    print(JSON.stringify({ bundles, packages, appliances, subscriptions, enrolmentCodes: codes }, null, 2));
   } else if (command === "grant-by-order") {
     const copy = options.copy !== undefined ? Number.parseInt(options.copy, 10) : 1;
     const granted = await grantSubscriptionByOrder(client, { tenantId: need("tenant"), instanceId: need("instance"), bundleId: need("bundle"), copyNumber: copy, startsOn: need("start"), endsOn: options.end ?? null, administrator: need("by"), note: options.note ?? null });
-    console.log(JSON.stringify({ granted }));
+    print(JSON.stringify({ granted }));
   } else if (command === "end-subscription") {
     const graceDays = Number.parseInt(need("grace-days"), 10);
     const ended = await endSubscriptionByAdmin(client, { subscriptionId: need("subscription"), graceDays, administrator: need("by"), reason: options.reason ?? null, confirmProviderNotTold: options["provider-not-told"] === "true" });
-    console.log(JSON.stringify({ ended }));
+    print(JSON.stringify({ ended }));
   } else if (command === "sell-by-order") {
     const id = need("id");
     const value = need("by-order");
     if (!["yes", "no"].includes(value)) throw new Error("--by-order is yes or no");
     const updated = await client.query("UPDATE company_os_function_bundles SET sold_by_order=$2,updated_at=now() WHERE id=$1 RETURNING id,sold_by_order", [id, value === "yes"]);
     if (!updated.rowCount) throw new Error(`bundle ${id} does not exist`);
-    console.log(JSON.stringify({ bundle: updated.rows[0] }));
+    print(JSON.stringify({ bundle: updated.rows[0] }));
   } else if (command === "orders") {
     const subscriptions = await orderSubscriptions(client);
     const audit = (await client.query("SELECT subscription_id,action,administrator,detail,created_at FROM company_os_subscription_audit ORDER BY created_at DESC LIMIT 200")).rows;
-    console.log(JSON.stringify({ subscriptions, audit }, null, 2));
+    print(JSON.stringify({ subscriptions, audit }, null, 2));
   } else if (command === "define-plan") {
     const yesNo = (name) => {
       const value = need(name);
@@ -225,33 +252,48 @@ try {
     const plan = await definePlan(client, {
       id: need("id"), name: need("name"), boxChf: need("box-chf"), currency: options.currency ?? "chf", pricesExcludeVat: yesNo("prices-exclude-vat"),
       earlyBirdCustomers: Number.parseInt(need("early-bird-customers"), 10), earlyBirdPercent: need("early-bird-percent"), earlyBirdNote: options["early-bird-note"] ?? null,
-      topUpUsdPerChf: need("top-up-usd-per-chf"), freeMonths: Number.parseInt(need("free-months"), 10), includes: need("includes").split("|"), administrator: need("by"),
+      topUpUsdPerChf: need("top-up-usd-per-chf"), topUpChoicesChf: options["top-up-choices-chf"] ?? null, topUpCapChf: options["top-up-cap-chf"] ?? null, freeMonths: Number.parseInt(need("free-months"), 10), includes: need("includes").split("|"), administrator: need("by"),
     });
-    console.log(JSON.stringify({ plan }));
+    print(JSON.stringify({ plan }));
   } else if (command === "plan-function") {
     const value = need("granted");
     if (!["yes", "no"].includes(value)) throw new Error("--granted is yes or no");
-    console.log(JSON.stringify({ planFunction: await setPlanFunction(client, { planId: need("plan"), bundleId: need("bundle"), granted: value === "yes", administrator: need("by") }) }));
+    print(JSON.stringify({ planFunction: await setPlanFunction(client, { planId: need("plan"), bundleId: need("bundle"), granted: value === "yes", administrator: need("by") }) }));
   } else if (command === "set-bundle-kind") {
-    console.log(JSON.stringify({ bundle: await setBundleKind(client, { bundleId: need("id"), kind: need("kind"), aiAllowanceUsd: options["ai-allowance-usd"] ?? null, administrator: need("by") }) }));
+    print(JSON.stringify({ bundle: await setBundleKind(client, { bundleId: need("id"), kind: need("kind"), aiAllowanceUsd: options["ai-allowance-usd"] ?? null, administrator: need("by") }) }));
   } else if (command === "mark-box") {
-    console.log(JSON.stringify({ box: await markBox(client, { tenantId: need("tenant"), instanceId: need("instance"), as: need("as"), note: options.note ?? null, administrator: need("by") }) }));
+    print(JSON.stringify({ box: await markBox(client, { tenantId: need("tenant"), instanceId: need("instance"), as: need("as"), note: options.note ?? null, administrator: need("by") }) }));
   } else if (command === "set-vat-rate") {
-    console.log(JSON.stringify({ vat: await setVatRate(client, { from: need("from"), percent: need("percent"), administrator: need("by") }) }));
+    print(JSON.stringify({ vat: await setVatRate(client, { from: need("from"), percent: need("percent"), administrator: need("by") }) }));
   } else if (command === "assign-plan") {
-    console.log(JSON.stringify({ assigned: await assignPlan(client, { tenantId: need("tenant"), instanceId: need("instance"), planId: need("plan"), startsOn: need("start"), endsOn: options.end ?? null, ownHardware: options["own-hardware"] === "true", administrator: need("by"), note: options.note ?? null }) }));
+    print(JSON.stringify({ assigned: await assignPlan(client, { tenantId: need("tenant"), instanceId: need("instance"), planId: need("plan"), startsOn: need("start"), endsOn: options.end ?? null, ownHardware: options["own-hardware"] === "true", administrator: need("by"), note: options.note ?? null }) }));
   } else if (command === "end-plan") {
-    console.log(JSON.stringify({ ended: await endPlan(client, { boxPlanId: need("box-plan"), graceDays: Number.parseInt(need("grace-days"), 10), administrator: need("by"), reason: options.reason ?? null }) }));
+    print(JSON.stringify({ ended: await endPlan(client, { boxPlanId: need("box-plan"), graceDays: Number.parseInt(need("grace-days"), 10), administrator: need("by"), reason: options.reason ?? null }) }));
   } else if (command === "add-invoice-line") {
-    console.log(JSON.stringify({ invoiceLine: await addInvoiceLine(client, { tenantId: need("tenant"), instanceId: need("instance"), month: need("month"), kind: need("kind"), amountChf: need("amount-chf"), description: options.description ?? null, administrator: need("by") }) }));
+    print(JSON.stringify({ invoiceLine: await addInvoiceLine(client, { tenantId: need("tenant"), instanceId: need("instance"), month: need("month"), kind: need("kind"), amountChf: need("amount-chf"), description: options.description ?? null, administrator: need("by") }) }));
   } else if (command === "invoice-csv") {
     process.stdout.write(invoiceCsv(await invoiceLines(client, { month: need("month"), tenantId: options.tenant ?? null, instanceId: options.instance ?? null }), { includeNotInvoiced: options["include-not-invoiced"] === "true" }));
   } else if (command === "plans") {
-    console.log(JSON.stringify({ plans: await planList(client) }, null, 2));
+    print(JSON.stringify({ plans: await planList(client) }, null, 2));
+  } else if (command === "register-ai-key") {
+    // a new key for a box on the AI ledger reads both keys: that needs the management key
+    const openrouter = openRouterKeys();
+    print(JSON.stringify({ aiKey: await registerAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), keyHash: need("hash"), label: options.label ?? null, administrator: need("by"), openrouter: openrouter.configured ? openrouter : undefined }) }));
+  } else if (command === "unregister-ai-key") {
+    // a box on the ledger is settled first (this month's top-ups and spend): that needs the management key
+    const openrouter = openRouterKeys();
+    print(JSON.stringify({ aiKey: await unregisterAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), administrator: need("by"), openrouter: openrouter.configured ? openrouter : undefined, revoke: options.revoke === "true" }) }));
+  } else if (command === "ai-keys") {
+    print(JSON.stringify({ aiKeys: await aiKeys(client) }, null, 2));
+  } else if (command === "ai-limit-sync") {
+    const openrouter = openRouterKeys();
+    if (!openrouter.configured) throw new Error("type the OpenRouter management key at a hidden prompt first (see the runbook)");
+    print(JSON.stringify({ aiLimit: await syncAiLimit(client, { tenantId: need("tenant"), instanceId: need("instance"), actor: need("by"), openrouter }) }));
   } else {
     throw new Error(`unknown command ${command}`);
   }
   await client.query("COMMIT");
+  for (const line of printed) console.log(line);
 } catch (error) {
   await client.query("ROLLBACK");
   console.error(error instanceof Error ? error.message : String(error));

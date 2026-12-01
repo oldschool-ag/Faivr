@@ -1,13 +1,15 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { authenticatedJson, type AuthenticatedRequest } from "@/lib/companyOs/http";
-import { activePublishers, StoreError, abandonBundleCheckout, applyDueOrderDates, boxPlanForAppliance, billingBundle, bundleForCheckout, bundleSubscriptionRow, cancellableSubscription, catalogForAppliance, checkoutCopySelection, createBundleSubscription, createStoreInstallation, liveSubscriptionForCopy, ownerEmail, recordBundleCheckout, redeemEnrolmentCode, scheduleBundleCancellation, subscriptionViewOf } from "@/lib/companyOs/privateStore";
+import { activePublishers, StoreError, abandonBundleCheckout, applyDueOrderDates, topUpForAppliance, boxPlanForAppliance, billingBundle, bundleForCheckout, bundleSubscriptionRow, cancellableSubscription, catalogForAppliance, checkoutCopySelection, createBundleSubscription, createStoreInstallation, liveSubscriptionForCopy, ownerEmail, recordBundleCheckout, redeemEnrolmentCode, scheduleBundleCancellation, subscriptionViewOf } from "@/lib/companyOs/privateStore";
 import { normalizePublicKeyPem, PublicKeyError } from "@/lib/companyOs/publisherKeys";
-import { copyNumberSchema, enrolmentRequestSchema, storeCancelSchema, storeCheckoutSchema, storeInstallationSchema } from "@/lib/companyOs/storeSchemas";
+import { copyNumberSchema, enrolmentRequestSchema, storeAiTopUpSchema, storeCancelSchema, storeCheckoutSchema, storeInstallationSchema } from "@/lib/companyOs/storeSchemas";
 import { uuidSchema } from "@/lib/companyOs/schemas";
 import { idempotent } from "@/lib/companyOs/store";
 import { billingProvider, billingProviderFor, BillingProviderError, paidCopyDescription } from "@/lib/companyOs/billing";
 import { reconcilePendingCheckouts } from "@/lib/companyOs/checkoutReconciliation";
+import { OrderError } from "@/lib/companyOs/subscriptionOrders.mjs";
+import { OpenRouterKeyError } from "@/lib/companyOs/openrouterKeys.mjs";
 
 /**
  * The private store routes of the Truchsess lifecycle API (T6b).
@@ -44,6 +46,9 @@ function failure(error: unknown) {
   if (error instanceof StoreError) return json({ error: error.message }, error.status);
   if (error instanceof PublicKeyError) return json({ error: `public_key_invalid: ${error.message}` }, 400);
   if (error instanceof BillingProviderError) return json({ error: error.message }, error.status);
+  if (error instanceof OrderError) return json({ error: error.code }, error.status);
+  // AI1: OpenRouter's answer in a code only (never the management key, never OpenRouter's text)
+  if (error instanceof OpenRouterKeyError) return json({ error: error.code }, [400, 404, 502, 503].includes(error.status) ? error.status : 502);
   const message = error instanceof Error ? error.message : "internal_error";
   const status = message.includes("not_configured") ? 503 : message.includes("not_found") ? 404 : message.includes("mismatch") || message.includes("reused") ? 409 : 502;
   return json({ error: message }, status);
@@ -241,7 +246,8 @@ export async function storeSubscriptionCancel(req: NextRequest) {
  * hardware, early bird, what it includes, its workflows, VAT basis) and the month's lines: the box,
  * each workflow and single agent at its price, the early-bird discount, one-time lines, net, VAT
  * and total, all in CHF. `aiAllowance` is what the box enforces this month (USD, never shown) and
- * the top-ups bought (CHF). The same lines Old School invoices from (store admin `invoice-csv`), so
+ * the top-ups bought (CHF); AI1: `managed` (the store holds the box's key limit) and `topUp` (the
+ * amounts the box's administrator may buy this month, each with the USD it buys at the plan's rate). The same lines Old School invoices from (store admin `invoice-csv`), so
  * the box's Plan and costs page and the invoice agree.
  */
 export async function storePlan(req: NextRequest) {
@@ -251,7 +257,31 @@ export async function storePlan(req: NextRequest) {
   if (month !== undefined && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return json({ error: "month_invalid" }, 400);
   try {
     await applyDueOrderDates({ tenantId: auth.principal.tenantId, instanceId: auth.principal.instanceId });
-    return json(await boxPlanForAppliance(auth.principal.tenantId, auth.principal.instanceId, month));
+    return json(await boxPlanForAppliance(auth.principal.tenantId, auth.principal.instanceId, month, undefined, new Date(), { ledger: req.nextUrl.searchParams.get("ai") === "ledger" }));
+  } catch (error) {
+    return failure(error);
+  }
+}
+
+/**
+ * POST /api/company-os/v1/store/ai-top-up (AI1): the box's administrator said Yes to a top-up. One
+ * step: the invoice line (CHF, this month), the record, and the key's new limit at OpenRouter; an
+ * amount the plan does not offer, or above the month's cap, is refused ("Ask Old School").
+ */
+export async function storeAiTopUp(req: NextRequest) {
+  const auth = await authenticatedJson(req);
+  if (auth instanceof NextResponse) return auth;
+  const parsed = storeAiTopUpSchema.safeParse(auth.json);
+  if (!parsed.success) return json({ error: "invalid_store_ai_top_up_request" }, 400);
+  if (principalMismatch(auth, parsed.data.tenantId, parsed.data.instanceId)) return json({ error: "principal_mismatch" }, 403);
+  try {
+    return json(
+      await idempotent(auth.principal.tenantId, auth.principal.idempotencyKey, "store.ai.top_up", auth.bodyHash, () =>
+        topUpForAppliance({ tenantId: auth.principal.tenantId, instanceId: auth.principal.instanceId, amountChfCents: parsed.data.amountChfCents, requestedBy: parsed.data.requestedBy },
+          { idempotencyKey: auth.principal.idempotencyKey, operation: "store.ai.top_up" }),
+      ),
+      201,
+    );
   } catch (error) {
     return failure(error);
   }

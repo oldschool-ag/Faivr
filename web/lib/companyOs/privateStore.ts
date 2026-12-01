@@ -7,7 +7,9 @@ import { normalizePublicKeyPem } from "./publisherKeys";
 import { isPublicSlot, type PublicSlot } from "@/lib/publicCatalogData";
 import type { BundleImage } from "./bundleImages";
 import { applyDueSubscriptionDates, subscriptionAccess } from "./subscriptionOrders.mjs";
-import { boxPlanView } from "./boxPlans.mjs";
+import { boxPlanView, currentMonth } from "./boxPlans.mjs";
+import { aiManaged, enableLedger, ledgerView, topUpByBox, topUpOffer } from "./aiAllowance.mjs";
+import { openRouterKeys } from "./openrouterKeys.mjs";
 
 /**
  * The private store (T6b): Old School's catalog of governed AI workers, installable on
@@ -428,8 +430,55 @@ export type BundleSubscriptionRow = {
 };
 
 /** ST1 plans: the box's plan and the month's lines, the same ones Old School invoices from. */
-export async function boxPlanForAppliance(tenantId: string, instanceId: string, month?: string, client?: Queryable) {
-  return boxPlanView(db(client), { tenantId, instanceId, month });
+export async function boxPlanForAppliance(tenantId: string, instanceId: string, month?: string, client?: Queryable, now = new Date(), options: { ledger?: boolean } = {}) {
+  // AI1 ledger: a box that can show its top-up balance says so (store/plan?ai=ledger); from then on its
+  // key carries top-ups over and it is offered top-ups
+  if (options.ledger) await enableLedger(db(client), { tenantId, instanceId, now });
+  const view = await boxPlanView(db(client), { tenantId, instanceId, month, now });
+  // AI1: whether the store holds this box's key limit (the box then locks its own limit to the
+  // allowance), and what its administrator may top up this month (the current month only)
+  const current = view.month === currentMonth(now);
+  const managed = await aiManaged(db(client), { tenantId, instanceId, now });
+  const topUp = current && managed ? await topUpOffer(db(client), { tenantId, instanceId, now }) : null;
+  const ledger = await ledgerView(db(client), { tenantId, instanceId });
+  return { ...view, aiAllowance: { ...view.aiAllowance, managed, topUp, ...ledger } };
+}
+
+/**
+ * AI1: a top-up a box's administrator bought inside the box: the invoice line, the record and the
+ * key's new limit at OpenRouter, in one transaction (a refused limit leaves nothing recorded).
+ */
+export async function topUpForAppliance(input: { tenantId: string; instanceId: string; amountChfCents: number; requestedBy: string; now?: Date }, request?: { idempotencyKey: string; operation: string }) {
+  const client = await getPgPool().connect();
+  try {
+    await client.query("BEGIN");
+    // Codex P1: the request's answer is stored with the purchase, in the same transaction, so a retry
+    // of a committed top-up is answered from it and never buys again (idempotent() finds it completed).
+    // Codex P2 (round 9): that answer and the COMMIT run inside topUpByBox's guard, so a purchase that
+    // rolls back after OpenRouter took the new limit puts the key's previous limit back
+    return await topUpByBox(client, { ...input, openrouter: openRouterKeys(), finish: async (result: unknown) => {
+      if (request) await client.query(
+        "UPDATE company_os_idempotency SET status='completed',response_body=$4,completed_at=now() WHERE tenant_id=$1 AND idempotency_key=$2 AND operation=$3 AND status='processing'",
+        [input.tenantId, request.idempotencyKey, request.operation, JSON.stringify(result)],
+      );
+      try {
+        await client.query("COMMIT");
+      } catch (error) {
+        // round 9 review: the server may have committed and only its answer was lost; the stored answer,
+        // read on another connection, tells. A committed purchase keeps its limit (no stop for a paid top-up)
+        if (request) {
+          const seen = await getPgPool().query("SELECT status FROM company_os_idempotency WHERE tenant_id=$1 AND idempotency_key=$2 AND operation=$3", [input.tenantId, request.idempotencyKey, request.operation]).catch(() => null);
+          if (seen?.rows[0]?.status === "completed") return;
+        }
+        throw error;
+      }
+    } });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 /**
