@@ -693,7 +693,8 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
     expect(await sync()).toMatchObject({ balanceUsdCents: 4000 });
     const NEW = "box1newhash0123456789ab";
-    await register(NEW);
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
     expect(await sync()).toMatchObject({ state: "set", balanceUsdCents: 4000 });
     expect(remote.get(NEW)).toEqual({ limit: 0 + 30 + 40, limit_reset: null });
   });
@@ -807,6 +808,27 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
     expect(await lapses()).toEqual([[40_000_000, "2026-12"]]);
+  });
+
+  it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ balanceUsdCents: 4000 });
+    spend(50); // January: USD 30 allowance + USD 40 balance, USD 50 used: USD 20 left
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_settle_needs_management_key" });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    await sync();
+    expect(remote.get(NEW)).toEqual({ limit: 20, limit_reset: null });
+    // what the new key uses next counts on: USD 15 more, USD 5 left
+    usage.set(NEW, 15);
+    vi.setSystemTime(new Date("2027-02-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ month: "2027-02", balanceUsdCents: 500 });
   });
 
   it("ledger review 7: a top-up that fails after OpenRouter took it puts back a key that was still monthly as monthly", async () => {

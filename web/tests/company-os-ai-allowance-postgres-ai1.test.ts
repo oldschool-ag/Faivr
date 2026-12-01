@@ -208,4 +208,28 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
     // both keys that were replaced are on the list to be stopped; none is lost
     expect(retired.rows).toEqual([{ key_hash: "box4first0123456789abcd" }, { key_hash: "box4seconda123456789ab" }]);
   });
+
+  it("Codex P2 (round 2): a key registered again while the day's job is stopping it never brings back the balance that job records as lapsed", async () => {
+    const box5 = randomUUID();
+    const box6 = randomUUID();
+    for (const [box, label] of [[box5, "box 5"], [box6, "box 6"]]) await admin.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem',$3,now())", [tenantId, box, label]);
+    const hash = "box5hash0123456789abcdef";
+    await admin.query("INSERT INTO company_os_retired_ai_keys(key_hash,tenant_id,instance_id,retired_by,balance_micro,ledger_since) VALUES($1,$2,$3,'test',40000000,now())", [hash, tenantId, box5]);
+    const [worker, registrar] = [await connect(), await connect()];
+    try {
+      // the day's job holds the retired key and stops it; a registration of the same key arrives meanwhile
+      await worker.query("BEGIN");
+      await worker.query("SELECT 1 FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
+      await worker.query("UPDATE company_os_retired_ai_keys SET stopped_at=now() WHERE key_hash=$1", [hash]);
+      const registering = inTransaction(registrar, () => registerAiKey(registrar, { tenantId, instanceId: box6, keyHash: hash, administrator: ADMIN }));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await worker.query("COMMIT");
+      await registering;
+    } finally {
+      await worker.end();
+      await registrar.end();
+    }
+    const row = (await admin.query("SELECT balance_micro FROM company_os_box_ai_keys WHERE instance_id=$1", [box6])).rows[0];
+    expect(Number(row.balance_micro)).toBe(0);
+  });
 });

@@ -65,7 +65,9 @@
 //   AI1 AI allowance: a client box's OpenRouter key has a limit in USD (its workflows' allowances plus the month's
 //   top-ups), which the store sets. Only the key's hash is ever registered, never the key.
 //   register-ai-key   --tenant <uuid> --instance <uuid> --hash <the key's hash from OpenRouter> --by <admin> [--label "box 3"]
-//                     registering a new key for a box takes the old one off: the day's sync sets the old key to 0
+//                     registering a new key for a box takes the old one off: the day's sync sets the old key to 0;
+//                     for a box on the AI ledger the new key goes on with what the box has left this month, which
+//                     needs the OpenRouter management key typed at a hidden prompt
 //   unregister-ai-key --tenant <uuid> --instance <uuid> --by <admin>
 //                     a box on the AI ledger is settled first: type the OpenRouter management key at a hidden prompt
 //                     a re-enrolled or returned box: the key is stopped (limit 0) by the day's sync, unless it is
@@ -269,7 +271,9 @@ try {
   } else if (command === "plans") {
     console.log(JSON.stringify({ plans: await planList(client) }, null, 2));
   } else if (command === "register-ai-key") {
-    console.log(JSON.stringify({ aiKey: await registerAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), keyHash: need("hash"), label: options.label ?? null, administrator: need("by") }) }));
+    // a new key for a box on the AI ledger reads both keys: that needs the management key
+    const openrouter = openRouterKeys();
+    console.log(JSON.stringify({ aiKey: await registerAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), keyHash: need("hash"), label: options.label ?? null, administrator: need("by"), openrouter: openrouter.configured ? openrouter : undefined }) }));
   } else if (command === "unregister-ai-key") {
     // a box on the ledger is settled first (this month's top-ups and spend): that needs the management key
     const openrouter = openRouterKeys();
