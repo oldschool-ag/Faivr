@@ -69,10 +69,11 @@
 //                     set to 0 at once, otherwise by the day's sync;
 //                     for a box on the AI ledger the new key goes on with what the box has left this month, which
 //                     needs the OpenRouter management key typed at a hidden prompt
-//   unregister-ai-key --tenant <uuid> --instance <uuid> --by <admin>
+//   unregister-ai-key --tenant <uuid> --instance <uuid> --by <admin> [--revoke]
 //                     a box on the AI ledger is settled first: type the OpenRouter management key at a hidden prompt
-//                     a re-enrolled or returned box: the key is stopped (limit 0) by the day's sync, unless it is
-//                     registered again first (for the re-enrolled box's new id)
+//                     a re-enrolled box: the key is stopped (limit 0) by the day's sync, unless it is registered
+//                     again first (for the re-enrolled box's new id); a box given back: --revoke stops the key at
+//                     once and records what it had left (needs the management key)
 //   ai-keys           the registered keys: box, label, the limit the store last set and when (no key, no hash);
 //                     limit null: not set yet (the day's sync, or ai-limit-sync, sets it)
 //   ai-limit-sync     --tenant <uuid> --instance <uuid> --by <admin>
@@ -278,7 +279,7 @@ try {
   } else if (command === "unregister-ai-key") {
     // a box on the ledger is settled first (this month's top-ups and spend): that needs the management key
     const openrouter = openRouterKeys();
-    console.log(JSON.stringify({ aiKey: await unregisterAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), administrator: need("by"), openrouter: openrouter.configured ? openrouter : undefined }) }));
+    console.log(JSON.stringify({ aiKey: await unregisterAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), administrator: need("by"), openrouter: openrouter.configured ? openrouter : undefined, revoke: options.revoke === "true" }) }));
   } else if (command === "ai-keys") {
     console.log(JSON.stringify({ aiKeys: await aiKeys(client) }, null, 2));
   } else if (command === "ai-limit-sync") {

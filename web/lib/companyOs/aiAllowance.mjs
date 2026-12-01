@@ -225,6 +225,9 @@ export async function unregisterAiKey(db, input) {
   await db.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
   const key = await db.query("SELECT key_hash,balance_micro,ledger_since,period_month,usage_snapshot_micro FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
   if (!key.rowCount) throw new OrderError("ai_key_not_registered", 404);
+  // Codex security P2 (round 6): a box given back (revoke) has its key stopped now, not at the day's job
+  const revoke = input.revoke === true;
+  if (revoke && (!input.openrouter || input.openrouter.configured === false)) throw new OrderError("ai_key_revoke_needs_management_key", 409);
   const row = key.rows[0];
   let carry = { balance: Number(row.balance_micro ?? 0), ledgerSince: row.ledger_since ?? null, period: null, snapshot: null };
   if (ledgerRow(row)) {
@@ -241,8 +244,36 @@ export async function unregisterAiKey(db, input) {
   // a lapse with a record if the day's job stops it
   await retire(db, row.key_hash, tenantId, instanceId, admin, now, carry);
   await db.query("DELETE FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
-  await aiAudit(db, tenantId, instanceId, "ai_key_unregistered", admin, {}, now);
+  await aiAudit(db, tenantId, instanceId, "ai_key_unregistered", admin, revoke ? { revoke: true } : {}, now);
+  // a marked box (test, Old School's own) is never touched; its key waits on the list as before
+  if (revoke && !(await mark(db, tenantId, instanceId))) {
+    const kept = (await db.query("SELECT tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 FOR UPDATE", [row.key_hash])).rows[0];
+    await stopRetired(db, row.key_hash, kept, { now, actor: admin, openrouter: input.openrouter });
+    return { tenantId, instanceId, unregistered: true, stopped: true };
+  }
   return { tenantId, instanceId, unregistered: true };
+}
+
+/**
+ * Stops a retired key (limit 0) and records what its box had left: a ledger key's month is settled first,
+ * read just before the key stops (Codex P2, round 4), and its line names the month it closes for its box
+ * (Codex P2, round 5); the rest lapses to Old School (recorded, never refunded). OpenRouter is called
+ * last, so a refusal there leaves nothing written. Run it in a transaction, with the retired row locked.
+ * @param {Db} db
+ */
+async function stopRetired(db, hash, kept, { now, actor, openrouter }) {
+  const tenantId = String(kept.tenant_id);
+  const instanceId = String(kept.instance_id);
+  const lapsed = ledgerRow(kept)
+    ? (await settledBalance(db, { ...kept, key_hash: hash }, { tenantId, instanceId, now, openrouter })).balanceMicro
+    : Number(kept.balance_micro ?? 0);
+  await db.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [hash, now]);
+  if (lapsed > 0) {
+    await db.query("INSERT INTO company_os_ai_top_up_lapses(id,tenant_id,instance_id,amount_micro,period_month,lapsed_at) VALUES($1,$2,$3,$4,$5,$6)",
+      [randomUUID(), tenantId, instanceId, lapsed, `${currentMonth(now)}-01`, now.toISOString()]);
+  }
+  await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, ledgerRow(kept) ? { ledger: true, periodMonth: monthLabelOf(kept.period_month), lapsedMicro: lapsed } : {}, now);
+  await openrouter.setMonthlyLimit(hash, 0);
 }
 
 /** The registered keys with their last limit (never a key). @param {Db} db */
@@ -504,21 +535,7 @@ export async function syncAllAiLimits(pool, input) {
         counts.marked += 1;
         continue;
       }
-      const now = input.now ?? new Date();
-      // the box's unused top-up balance lapses to Old School with the key (recorded, never refunded): a
-      // ledger key's month is settled first, read just before the key stops (Codex P2, round 4)
-      const kept = still.rows[0];
-      const lapsed = ledgerRow(kept)
-        ? (await settledBalance(client, { ...kept, key_hash: hash }, { tenantId: String(kept.tenant_id), instanceId: String(kept.instance_id), now, openrouter: input.openrouter })).balanceMicro
-        : Number(kept.balance_micro ?? 0);
-      await input.openrouter.setMonthlyLimit(hash, 0);
-      await client.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [hash, now]);
-      if (lapsed > 0) {
-        await client.query("INSERT INTO company_os_ai_top_up_lapses(id,tenant_id,instance_id,amount_micro,period_month,lapsed_at) VALUES($1,$2,$3,$4,$5,$6)",
-          [randomUUID(), String(still.rows[0].tenant_id), String(still.rows[0].instance_id), lapsed, `${currentMonth(now)}-01`, now.toISOString()]);
-      }
-      // a ledger key's line names the month it closes for its box (Codex P2, round 5)
-      await aiAudit(client, String(kept.tenant_id), String(kept.instance_id), "ai_key_stopped", input.actor ?? "store (daily sync)", ledgerRow(kept) ? { ledger: true, periodMonth: monthLabelOf(kept.period_month), lapsedMicro: lapsed } : {}, now);
+      await stopRetired(client, hash, still.rows[0], { now: input.now ?? new Date(), actor: input.actor ?? "store (daily sync)", openrouter: input.openrouter });
       await client.query("COMMIT");
       counts.retired += 1;
     } catch {

@@ -1045,6 +1045,21 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ status: 404 });
   });
 
+  it("Codex security P2 (round 6): a box given back has its key stopped at once (unregister with revoke), with its lapse and a closed month", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(50); // USD 20 of the top-up left
+    await expect(unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, revoke: true })).rejects.toMatchObject({ code: "ai_key_revoke_needs_management_key" });
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys(), revoke: true });
+    expect(remote.get(HASH)).toMatchObject({ limit: 0 });
+    expect(await lapses()).toEqual([[20_000_000, "2026-12"]]);
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 0 });
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();
