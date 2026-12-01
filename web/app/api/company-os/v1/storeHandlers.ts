@@ -257,7 +257,7 @@ export async function storePlan(req: NextRequest) {
   if (month !== undefined && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return json({ error: "month_invalid" }, 400);
   try {
     await applyDueOrderDates({ tenantId: auth.principal.tenantId, instanceId: auth.principal.instanceId });
-    return json(await boxPlanForAppliance(auth.principal.tenantId, auth.principal.instanceId, month));
+    return json(await boxPlanForAppliance(auth.principal.tenantId, auth.principal.instanceId, month, undefined, new Date(), { ledger: req.nextUrl.searchParams.get("ai") === "ledger" }));
   } catch (error) {
     return failure(error);
   }

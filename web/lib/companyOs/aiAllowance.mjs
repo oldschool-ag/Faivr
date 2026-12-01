@@ -2,6 +2,10 @@
 //
 // - The allowance of a month is each workflow's whole monthly allowance (also in its first month) plus
 //   the month's top-ups (boxPlans.monthAllowanceUsdCents); the invoice counts days, the allowance not.
+// - Ledger (CEO, 1 Dec 2026): a top-up stays until used, also in the next months; the allowance is used
+//   first and does not carry over; at the contract's end the rest lapses to Old School (recorded, no refund).
+//   A box on the ledger has a key with no reset at OpenRouter (see ledgerState); a box that cannot show its
+//   balance yet keeps the monthly key below and is offered no top-up.
 // - The hard stop is OpenRouter's limit on the box's own key (monthly reset at OpenRouter). The store keeps
 //   only the key's hash (registered by an administrator) and sets the limit to the allowance: when a box
 //   tops up, and once a day for every registered box (the day's sync also repairs a limit that a failed
@@ -138,23 +142,126 @@ export async function unregisterAiKey(db, input) {
 
 /** The registered keys with their last limit (never a key). @param {Db} db */
 export async function aiKeys(db) {
-  const rows = await db.query("SELECT tenant_id,instance_id,label,registered_by,registered_at,limit_usd_cents,limit_set_at FROM company_os_box_ai_keys ORDER BY registered_at");
+  const rows = await db.query("SELECT tenant_id,instance_id,label,registered_by,registered_at,limit_usd_cents,limit_set_at,ledger_since,balance_micro FROM company_os_box_ai_keys ORDER BY registered_at");
   // a box can have several enrolled keys over time: the label of a live one, once per box
   const boxes = await db.query("SELECT tenant_id,instance_id,label FROM company_os_instance_keys WHERE revoked_at IS NULL AND label IS NOT NULL");
   const boxLabel = new Map(boxes.rows.map((row) => [`${row.tenant_id}/${row.instance_id}`, row.label]));
   return rows.rows.map((row) => ({ tenantId: row.tenant_id, instanceId: row.instance_id, label: row.label, boxLabel: boxLabel.get(`${row.tenant_id}/${row.instance_id}`) ?? null, registeredBy: row.registered_by,
-    registeredAt: new Date(row.registered_at).toISOString(), limitUsdCents: row.limit_usd_cents === null ? null : Number(row.limit_usd_cents), limitSetAt: row.limit_set_at ? new Date(row.limit_set_at).toISOString() : null }));
+    registeredAt: new Date(row.registered_at).toISOString(), limitUsdCents: row.limit_usd_cents === null ? null : Number(row.limit_usd_cents), limitSetAt: row.limit_set_at ? new Date(row.limit_set_at).toISOString() : null,
+    // AI1 ledger: a key on the ledger has no monthly reset; its limit counts its lifetime usage, and the
+    // top-up balance carried into this period is shown beside it
+    ledger: Boolean(row.ledger_since), topUpBalanceUsdCents: row.ledger_since ? Math.floor(Number(row.balance_micro ?? 0) / MICRO_PER_CENT) : null }));
+}
+
+const MICRO_PER_CENT = 10_000;
+
+/**
+ * AI1 ledger: what a month gives a box, in micro-dollars: its workflows' allowance (each whole; it does not
+ * carry over) and the month's top-ups (they carry over until used). Nothing for a month without a plan.
+ * @param {Db} db
+ */
+async function monthParts(db, tenantId, instanceId, monthLabel) {
+  const month = parseMonth(monthLabel);
+  const plan = await planInMonth(db, tenantId, instanceId, month);
+  if (!plan) return { plan: null, allowanceMicro: 0, topUpMicro: 0 };
+  const lines = await invoiceLines(db, { month: month.label, tenantId, instanceId, withoutTotals: true });
+  const topUpCents = lines.filter((line) => line.line === "ai_top_up").reduce((sum, line) => sum + Number(line.monthAllowanceUsdCents ?? 0), 0);
+  const allCents = monthAllowanceUsdCents(lines);
+  return { plan, allowanceMicro: (allCents - topUpCents) * MICRO_PER_CENT, topUpMicro: topUpCents * MICRO_PER_CENT };
+}
+
+/** @param {string | Date | null} value */
+function monthLabelOf(value) {
+  if (!value) return null;
+  return (value instanceof Date ? value.toISOString() : String(value)).slice(0, 7);
+}
+
+/**
+ * AI1 ledger (CEO, 1 Dec 2026): the key's limit against its lifetime usage, never reset at OpenRouter.
+ * The box's period starts at the store's first sync in a month (so nothing must be read at an exact
+ * moment): at that sync the spend of the period that ended is the lifetime usage now minus the snapshot
+ * taken at its start; it is paid from that month's allowance first, then from the top-up balance carried
+ * in plus that month's top-ups; the rest carries into the new period. A box with no plan in the new
+ * period (its contract ended) has its rest lapse to Old School (recorded, never refunded) and its key
+ * stops at its usage. The limit is always: snapshot + this period's allowance + balance + this month's
+ * top-ups (+ a top-up being bought). Nothing is written here: the caller sets the limit first, then writes.
+ * @param {Db} db
+ * @param {{ key_hash: string; period_month: string | Date | null; usage_snapshot_micro: unknown; balance_micro: unknown }} key
+ * @param {{ tenantId: string; instanceId: string; now: Date; extraMicro?: number; openrouter: { get: (hash: string) => Promise<{ limitMicro: number | null; usageMicro: number | null; limitReset: string | null }> } }} input
+ */
+async function ledgerState(db, key, input) {
+  const current = currentMonth(input.now);
+  const remote = await input.openrouter.get(key.key_hash);
+  if (remote.usageMicro === null) throw new OrderError("openrouter_usage_missing", 502);
+  let period = monthLabelOf(key.period_month);
+  let snapshot = key.usage_snapshot_micro === null || key.usage_snapshot_micro === undefined ? null : Number(key.usage_snapshot_micro);
+  let balance = Number(key.balance_micro ?? 0);
+  let lapseMicro = 0;
+  let rolled = false;
+  const now = await monthParts(db, input.tenantId, input.instanceId, current);
+  if (period === null || snapshot === null) {
+    // the first ledger sync of this key: its period starts now
+    period = current;
+    snapshot = remote.usageMicro;
+    balance = 0;
+    rolled = true;
+  } else if (period !== current) {
+    const ended = await monthParts(db, input.tenantId, input.instanceId, period);
+    const spent = Math.max(0, remote.usageMicro - snapshot);
+    const fromTopUps = Math.max(0, spent - ended.allowanceMicro);
+    // an overshoot (OpenRouter's last request past the limit) never makes the balance negative
+    balance = Math.max(0, balance + ended.topUpMicro - fromTopUps);
+    if (!now.plan) {
+      lapseMicro = balance;
+      balance = 0;
+    }
+    period = current;
+    snapshot = remote.usageMicro;
+    rolled = true;
+  }
+  const target = now.plan ? snapshot + now.allowanceMicro + balance + now.topUpMicro + (input.extraMicro ?? 0) : snapshot;
+  return { remote, period, snapshot, balance, lapseMicro, rolled, target, hasPlan: Boolean(now.plan), allowanceMicro: now.allowanceMicro, topUpMicro: now.topUpMicro };
+}
+
+/** Writes a ledger state OpenRouter took. @param {Db} db */
+async function writeLedger(db, tenantId, instanceId, state, now, actor) {
+  await db.query("UPDATE company_os_box_ai_keys SET period_month=$3,usage_snapshot_micro=$4,balance_micro=$5,limit_micro=$6,limit_usd_cents=$7,limit_set_at=$8 WHERE tenant_id=$1 AND instance_id=$2",
+    [tenantId, instanceId, `${state.period}-01`, state.snapshot, state.balance, state.target, Math.floor(state.target / MICRO_PER_CENT), now]);
+  if (state.lapseMicro > 0) {
+    await db.query("INSERT INTO company_os_ai_top_up_lapses(id,tenant_id,instance_id,amount_micro,period_month,lapsed_at) VALUES($1,$2,$3,$4,$5,$6)",
+      [randomUUID(), tenantId, instanceId, state.lapseMicro, `${state.period}-01`, now.toISOString()]);
+    await aiAudit(db, tenantId, instanceId, "ai_limit_set", actor, { lapsedTopUpMicro: state.lapseMicro, reason: "contract ended; the unused top-up balance lapses to Old School (no refund)" }, now);
+  }
+}
+
+/**
+ * A box says it can show the ledger (its AI page reads the store's plan answer); from then on the store
+ * keeps its key without the monthly reset and offers it top-ups that carry over. Nothing for a box
+ * without a registered key or a marked one. @param {Db} db
+ */
+export async function enableLedger(db, input) {
+  if (await mark(db, input.tenantId, input.instanceId)) return false;
+  const now = input.now ?? new Date();
+  const updated = await db.query("UPDATE company_os_box_ai_keys SET ledger_since=$3 WHERE tenant_id=$1 AND instance_id=$2 AND ledger_since IS NULL", [input.tenantId, input.instanceId, now]);
+  return Boolean(updated.rowCount);
+}
+
+/** The box's ledger as the store last set it (no OpenRouter call), for its plan answer. @param {Db} db */
+export async function ledgerView(db, input) {
+  const row = (await db.query("SELECT ledger_since,period_month,balance_micro FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [input.tenantId, input.instanceId])).rows[0];
+  if (!row || !row.ledger_since) return { ledger: false, topUpBalanceUsdCents: null };
+  return { ledger: true, periodMonth: monthLabelOf(row.period_month), topUpBalanceUsdCents: Math.floor(Number(row.balance_micro ?? 0) / MICRO_PER_CENT) };
 }
 
 /**
  * Sets one box's key limit to its allowance this month. Nothing for a marked box, a box with no plan
  * this month, or a box without a registered key. Run it in a transaction.
  * @param {Db} db
- * @param {{ tenantId: string; instanceId: string; now?: Date; actor?: string; openrouter: { get: (hash: string) => Promise<{ limitUsdCents: number | null; limitReset: string | null }>; setMonthlyLimit: (hash: string, usdCents: number) => Promise<unknown> } }} input
+ * @param {{ tenantId: string; instanceId: string; now?: Date; actor?: string; openrouter: any }} input
  */
 export async function syncAiLimit(db, input) {
   const now = input.now ?? new Date();
-  const key = await db.query("SELECT key_hash,limit_usd_cents FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [input.tenantId, input.instanceId]);
+  const key = await db.query("SELECT key_hash,limit_usd_cents,ledger_since,period_month,usage_snapshot_micro,balance_micro FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [input.tenantId, input.instanceId]);
   if (!key.rowCount) return { state: "no_key" };
   const allowance = await boxAllowance(db, { tenantId: input.tenantId, instanceId: input.instanceId, now });
   if (allowance.marked) return { state: "marked" };
@@ -162,6 +269,18 @@ export async function syncAiLimit(db, input) {
   // as Old School made it; after its plan ended, the key stops (limit 0),
   // so a box whose contract ended does not keep spending Old School's credit.
   if (!allowance.hasPlan && !(await hadPlan(db, input.tenantId, input.instanceId, now))) return { state: "no_plan" };
+  if (key.rows[0].ledger_since) {
+    // AI1 ledger: OpenRouter takes the limit first; the ledger is written only once it did
+    const state = await ledgerState(db, key.rows[0], { tenantId: input.tenantId, instanceId: input.instanceId, now, openrouter: input.openrouter });
+    const differs = state.remote.limitMicro !== state.target || state.remote.limitReset !== null;
+    if (differs) await input.openrouter.setLedgerLimit(key.rows[0].key_hash, state.target);
+    await writeLedger(db, input.tenantId, input.instanceId, state, now, input.actor ?? "store (daily sync)");
+    if (differs)
+      await aiAudit(db, input.tenantId, input.instanceId, "ai_limit_set", input.actor ?? "store (daily sync)", { month: state.period, limitMicro: state.target, previousMicro: state.remote.limitMicro, balanceMicro: state.balance, rolled: state.rolled, planEnded: !state.hasPlan }, now);
+    const limitUsdCents = Math.floor(state.target / MICRO_PER_CENT);
+    if (!state.hasPlan) return { state: differs ? "stopped" : "unchanged", month: state.period, limitUsdCents, balanceUsdCents: 0, lapsedUsdCents: Math.floor(state.lapseMicro / MICRO_PER_CENT) };
+    return { state: differs ? "set" : "unchanged", month: state.period, limitUsdCents, balanceUsdCents: Math.floor(state.balance / MICRO_PER_CENT) };
+  }
   const target = allowance.hasPlan ? allowance.usdCents : 0;
   const remote = await input.openrouter.get(key.rows[0].key_hash);
   const differs = remote.limitUsdCents !== target || remote.limitReset !== "monthly";
@@ -254,7 +373,9 @@ export async function topUpOffer(db, input) {
   const now = input.now ?? new Date();
   const month = parseMonth(currentMonth(now));
   if (await mark(db, input.tenantId, input.instanceId)) return null;
-  const key = await db.query("SELECT 1 FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [input.tenantId, input.instanceId]);
+  // AI1 ledger: top-ups carry over, so only a box on the ledger is offered one (a box that cannot show its
+  // balance yet keeps today's monthly key and buys no top-up by itself; Old School's own top-up still goes)
+  const key = await db.query("SELECT 1 FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 AND ledger_since IS NOT NULL", [input.tenantId, input.instanceId]);
   const plan = key.rowCount ? await planInMonth(db, input.tenantId, input.instanceId, month) : null;
   if (!plan || !(Number(plan.top_up_usd_cents_per_chf) > 0)) return null;
   const bought = await db.query("SELECT coalesce(sum(amount_cents),0) AS cents FROM company_os_ai_top_ups WHERE tenant_id=$1 AND instance_id=$2 AND invoice_month=$3", [input.tenantId, input.instanceId, month.start.toISOString().slice(0, 10)]);
@@ -271,7 +392,7 @@ export async function topUpOffer(db, input) {
  * A top-up a box's administrator bought inside the box. Run it in a transaction: the invoice line, the
  * record and the key's new limit stand together, or none of them.
  * @param {Db} db
- * @param {{ tenantId: string; instanceId: string; amountChfCents: unknown; requestedBy: unknown; now?: Date; openrouter: { setMonthlyLimit: (hash: string, usdCents: number) => Promise<unknown> } }} input
+ * @param {{ tenantId: string; instanceId: string; amountChfCents: unknown; requestedBy: unknown; now?: Date; openrouter: { get: (hash: string) => Promise<{ limitMicro: number | null; usageMicro: number | null; limitReset: string | null }>; setLedgerLimit: (hash: string, micro: number) => Promise<unknown> } }} input
  */
 export async function topUpByBox(db, input) {
   const now = input.now ?? new Date();
@@ -280,7 +401,7 @@ export async function topUpByBox(db, input) {
   const amount = Number(input.amountChfCents);
   if (!Number.isSafeInteger(amount) || amount <= 0) throw new OrderError("top_up_amount_invalid", 400);
   // one top-up of a box at a time (the box's key row, the one syncAiLimit locks)
-  const key = await db.query("SELECT key_hash FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [input.tenantId, input.instanceId]);
+  const key = await db.query("SELECT key_hash,ledger_since,period_month,usage_snapshot_micro,balance_micro FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [input.tenantId, input.instanceId]);
   if (!key.rowCount) throw new OrderError("ai_key_not_registered_ask_old_school", 409);
   if (await mark(db, input.tenantId, input.instanceId)) throw new OrderError("top_up_not_for_this_box", 409);
   const offer = await topUpOffer(db, { tenantId: input.tenantId, instanceId: input.instanceId, now });
@@ -288,36 +409,35 @@ export async function topUpByBox(db, input) {
   const choice = offer.choices.find((item) => item.chfCents === amount);
   if (!choice) throw new OrderError("top_up_amount_not_offered", 400);
   if (!choice.allowed) throw new OrderError("top_up_cap_reached_ask_old_school", 409);
-  // The hard stop first, and nothing written before OpenRouter took it: the new limit is this month's
-  // allowance plus what this top-up buys (the same rounding as the invoice line). If OpenRouter
-  // refuses, no invoice line, record or audit exists. If writing fails after it, the transaction
-  // rolls back and the day's sync brings the limit back to the allowance.
-  const before = await boxAllowance(db, { tenantId: input.tenantId, instanceId: input.instanceId, now });
-  const target = before.usdCents + choice.usdCents;
+  // The hard stop first, and nothing written before OpenRouter took it: the new limit is the ledger's
+  // (snapshot + this period's allowance + balance + this month's top-ups) plus what this top-up buys (the
+  // same rounding as the invoice line). If OpenRouter refuses, no invoice line, record, ledger change or
+  // audit exists; any failure after it puts the key's previous limit back.
+  const state = await ledgerState(db, key.rows[0], { tenantId: input.tenantId, instanceId: input.instanceId, now, extraMicro: choice.usdCents * MICRO_PER_CENT, openrouter: input.openrouter });
   try {
     // inside the guard: a timeout after OpenRouter took the limit is put back too
-    await input.openrouter.setMonthlyLimit(key.rows[0].key_hash, target);
-    return await recordTopUp(db, { ...input, now, requestedBy, amount, offer, choice, target });
+    await input.openrouter.setLedgerLimit(key.rows[0].key_hash, state.target);
+    return await recordTopUp(db, { ...input, now, requestedBy, amount, offer, choice, state });
   } catch (error) {
-    // nothing was written: the key goes back to the allowance it had (the day's sync repairs it if this fails too)
-    await input.openrouter.setMonthlyLimit(key.rows[0].key_hash, before.usdCents).catch(() => {});
+    if (state.remote.limitMicro !== null) await input.openrouter.setLedgerLimit(key.rows[0].key_hash, state.remote.limitMicro).catch(() => {});
     throw error;
   }
 }
 
-/** The writes of a top-up OpenRouter took: the invoice line, the record, the key's limit, the audit line. */
-async function recordTopUp(db, { tenantId, instanceId, now, requestedBy, amount, offer, choice, target }) {
-  const input = { tenantId, instanceId };
-  const line = await addInvoiceLine(db, { tenantId: input.tenantId, instanceId: input.instanceId, month: offer.month, kind: "ai-top-up",
+/** The writes of a top-up OpenRouter took: the invoice line, the record, the ledger, the audit line. */
+async function recordTopUp(db, { tenantId, instanceId, now, requestedBy, amount, offer, choice, state }) {
+  const line = await addInvoiceLine(db, { tenantId, instanceId, month: offer.month, kind: "ai-top-up",
     amountChf: (amount / 100).toFixed(2), administrator: requestedBy, description: "AI top-up (bought in the box)", now });
-  const allowance = await boxAllowance(db, { tenantId: input.tenantId, instanceId: input.instanceId, now });
-  if (allowance.usdCents !== target || line.allowanceUsdCents !== choice.usdCents) throw new OrderError("top_up_allowance_mismatch", 500);
+  if (line.allowanceUsdCents !== choice.usdCents) throw new OrderError("top_up_allowance_mismatch", 500);
+  const parts = await monthParts(db, tenantId, instanceId, offer.month);
+  if (state.snapshot + parts.allowanceMicro + state.balance + parts.topUpMicro !== state.target) throw new OrderError("top_up_allowance_mismatch", 500);
   const month = parseMonth(offer.month);
+  const plan = await planInMonth(db, tenantId, instanceId, month);
   await db.query(
     "INSERT INTO company_os_ai_top_ups(id,tenant_id,instance_id,invoice_item_id,invoice_month,amount_cents,usd_cents,usd_cents_per_chf,requested_by,limit_usd_cents_after,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-    [randomUUID(), input.tenantId, input.instanceId, line.invoiceLineId, month.start.toISOString().slice(0, 10), amount, line.allowanceUsdCents, Number(allowance.plan.top_up_usd_cents_per_chf), requestedBy, allowance.usdCents, now.toISOString()],
+    [randomUUID(), tenantId, instanceId, line.invoiceLineId, month.start.toISOString().slice(0, 10), amount, line.allowanceUsdCents, Number(plan.top_up_usd_cents_per_chf), requestedBy, Math.floor(state.target / MICRO_PER_CENT), now.toISOString()],
   );
-  await db.query("UPDATE company_os_box_ai_keys SET limit_usd_cents=$3,limit_set_at=$4 WHERE tenant_id=$1 AND instance_id=$2", [input.tenantId, input.instanceId, allowance.usdCents, now]);
-  await aiAudit(db, input.tenantId, input.instanceId, "ai_top_up", requestedBy, { month: offer.month, amountChfCents: amount, usdCents: line.allowanceUsdCents, limitUsdCents: allowance.usdCents }, now);
-  return { month: offer.month, amountChfCents: amount, usdCents: line.allowanceUsdCents, allowanceUsdCents: allowance.usdCents };
+  await writeLedger(db, tenantId, instanceId, state, now, requestedBy);
+  await aiAudit(db, tenantId, instanceId, "ai_top_up", requestedBy, { month: offer.month, amountChfCents: amount, usdCents: line.allowanceUsdCents, limitMicro: state.target, balanceMicro: state.balance }, now);
+  return { month: offer.month, amountChfCents: amount, usdCents: line.allowanceUsdCents, allowanceUsdCents: Math.floor((parts.allowanceMicro + parts.topUpMicro) / MICRO_PER_CENT), topUpBalanceUsdCents: Math.floor(state.balance / MICRO_PER_CENT) };
 }

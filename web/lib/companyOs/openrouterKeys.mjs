@@ -60,6 +60,10 @@ export function openRouterKeys(options = {}) {
     const limit = typeof data?.limit === "number" ? Math.round(data.limit * 100) : null;
     return {
       limitUsdCents: limit,
+      // AI1 ledger (CEO, 1 Dec): the key's limit and its lifetime usage in micro-dollars (OpenRouter counts
+      // below the cent); ``usage`` never resets, ``usage_monthly`` does on the 1st
+      limitMicro: typeof data?.limit === "number" ? Math.round(data.limit * 1e6) : null,
+      usageMicro: typeof data?.usage === "number" ? Math.round(data.usage * 1e6) : null,
       limitReset: typeof data?.limit_reset === "string" ? data.limit_reset : null,
       usageMonthlyUsdCents: typeof data?.usage_monthly === "number" ? Math.round(data.usage_monthly * 100) : null,
       disabled: data?.disabled === true,
@@ -74,6 +78,11 @@ export function openRouterKeys(options = {}) {
     setMonthlyLimit: (hash, usdCents) => {
       if (!Number.isSafeInteger(usdCents) || usdCents < 0) throw new OpenRouterKeyError("ai_limit_invalid", 400);
       return call("PATCH", hash, { limit: usdCents / 100, limit_reset: "monthly" });
+    },
+    /** AI1 ledger: the key's limit in micro-dollars against its lifetime usage, never reset. @param {string} hash @param {number} micro */
+    setLedgerLimit: (hash, micro) => {
+      if (!Number.isSafeInteger(micro) || micro < 0) throw new OpenRouterKeyError("ai_limit_invalid", 400);
+      return call("PATCH", hash, { limit: micro / 1e6, limit_reset: null });
     },
   };
 }

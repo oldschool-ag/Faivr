@@ -37,6 +37,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   let appliance: Appliance;
   let tenantId: string;
   let remote: Map<string, Remote>;
+  let usage: Map<string, number>;
   let calls: Array<{ method: string; url: string; body: unknown; authorization: string | null }>;
   let openRouterDown: false | "500" | "unreachable" | "patch";
 
@@ -45,6 +46,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     vi.setSystemTime(DECEMBER);
     holder.pool = createStoreDb().pool;
     remote = new Map();
+    usage = new Map();
     calls = [];
     openRouterDown = false;
     vi.stubEnv("OPENROUTER_MANAGEMENT_KEY", MANAGEMENT_KEY);
@@ -63,7 +65,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
       const key = remote.get(match[1]);
       if (!key) return new Response("{}", { status: 404 });
       if (method === "PATCH") Object.assign(key, body);
-      return Response.json({ data: { ...key, usage_monthly: 1.5, disabled: false } });
+      return Response.json({ data: { ...key, usage: usage.get(match[1]) ?? 0, usage_monthly: 1.5, disabled: false } });
     }));
     for (const [id, name] of [["customers", "Customers"], ["product-management", "Product management"]]) {
       await upsertBundle({ id, name, description: `${name} workflow.`, stripePriceId: null, polarProductId: null, monthlyPriceCents: 17900 });
@@ -106,6 +108,8 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     const response = await storeAiTopUp(signedRequest(appliance, "POST", "/api/company-os/v1/store/ai-top-up", body, { idempotencyKey }));
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   };
+  // AI1 ledger: the box says it can show its top-up balance (store/plan?ai=ledger)
+  const ledger = async () => expect((await storePlan(signedRequest(appliance, "GET", "/api/company-os/v1/store/plan?ai=ledger"))).status).toBe(200);
   const plan = async () => (await (await storePlan(signedRequest(appliance, "GET", "/api/company-os/v1/store/plan"))).json()) as { aiAllowance: Record<string, unknown> };
   const recorded = async () => ({
     lines: (await holder.pool.query("SELECT kind,amount_cents,allowance_usd_cents FROM company_os_invoice_items ORDER BY created_at")).rows,
@@ -132,11 +136,12 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   it("a CHF 50 top-up at 0.80 gives USD 40: one invoice line this month, the record, and the key's new limit in one step", async () => {
     await assign();
     await register();
+    await ledger();
     await sync();
     const answer = await topUp(5000);
     expect(answer.status, JSON.stringify(answer.body)).toBe(201);
-    expect(answer.body).toEqual({ month: "2026-12", amountChfCents: 5000, usdCents: 4000, allowanceUsdCents: 7000 });
-    expect(remote.get(HASH)).toEqual({ limit: 70, limit_reset: "monthly" });
+    expect(answer.body).toEqual({ month: "2026-12", amountChfCents: 5000, usdCents: 4000, allowanceUsdCents: 7000, topUpBalanceUsdCents: 0 });
+    expect(remote.get(HASH)).toEqual({ limit: 70, limit_reset: null });
     const { lines, topUps, audit } = await recorded();
     expect(lines).toEqual([{ kind: "ai_top_up", amount_cents: 5000, allowance_usd_cents: 4000 }]);
     expect(topUps).toEqual([{ amount_cents: 5000, usd_cents: 4000, usd_cents_per_chf: 80, requested_by: "in the box: Anna Muster (administrator)", limit_usd_cents_after: 7000 }]);
@@ -150,6 +155,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   it("a top-up OpenRouter refuses leaves nothing recorded, and the box may try again with the same request", async () => {
     await assign();
     await register();
+    await ledger();
     await sync();
     const key = "ai-top-up-retry-1";
     openRouterDown = "500";
@@ -172,6 +178,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   it("offers only the plan's amounts, at most CHF 200 a month; above that the box is told to ask Old School, whose own top-up still goes", async () => {
     await assign();
     await register();
+    await ledger();
     expect((await topUp(3000)).body).toEqual({ error: "top_up_amount_not_offered" });
     expect((await topUp(10000)).status).toBe(201);
     expect((await plan()).aiAllowance.topUp).toEqual({ month: "2026-12", leftChfCents: 10000, choices: [{ chfCents: 2000, usdCents: 1600, allowed: true }, { chfCents: 5000, usdCents: 4000, allowed: true }, { chfCents: 10000, usdCents: 8000, allowed: true }] });
@@ -191,11 +198,12 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await definePlan(holder.pool, { id: PLAN, name: "Truchsess box", boxChf: "100", earlyBirdCustomers: 0, earlyBirdPercent: "0", earlyBirdNote: null, topUpUsdPerChf: "1", freeMonths: 0, pricesExcludeVat: true, includes: ["Setup in our office"], administrator: ADMIN });
     await assign();
     await register();
+    await ledger();
     await sync();
     // define-plan without the top-up options keeps the amounts and cap the plan had
     expect((await plan()).aiAllowance.topUp).toEqual({ month: "2026-12", leftChfCents: 20000, choices: [{ chfCents: 2000, usdCents: 2000, allowed: true }, { chfCents: 5000, usdCents: 5000, allowed: true }, { chfCents: 10000, usdCents: 10000, allowed: true }] });
-    expect((await topUp(5000)).body).toEqual({ month: "2026-12", amountChfCents: 5000, usdCents: 5000, allowanceUsdCents: 8000 });
-    expect(remote.get(HASH)).toEqual({ limit: 80, limit_reset: "monthly" });
+    expect((await topUp(5000)).body).toEqual({ month: "2026-12", amountChfCents: 5000, usdCents: 5000, allowanceUsdCents: 8000, topUpBalanceUsdCents: 0 });
+    expect(remote.get(HASH)).toEqual({ limit: 80, limit_reset: null });
   });
 
   it("never touches Old School's own box or a test box: no limit, no top-up, nothing offered", async () => {
@@ -238,7 +246,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem','box 2',now())", [tenantId, other]);
     await expect(registerAiKey(holder.pool, { tenantId, instanceId: other, keyHash: HASH, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_registered_for_another_box" });
     const listed = await aiKeys(holder.pool);
-    expect(listed).toEqual([expect.objectContaining({ tenantId, instanceId: appliance.instanceId, label: "box 1", boxLabel: "Muster AG office", limitUsdCents: null })]);
+    expect(listed).toEqual([expect.objectContaining({ tenantId, instanceId: appliance.instanceId, label: "box 1", boxLabel: "Muster AG office", limitUsdCents: null, ledger: false, topUpBalanceUsdCents: null })]);
     expect(JSON.stringify(listed)).not.toContain(HASH);
   });
 
@@ -295,6 +303,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   it("security review: a name the database refuses never leaves the key's limit raised, and control characters are refused", async () => {
     await assign();
     await register();
+    await ledger();
     await sync();
     const nul = envelope(appliance, { amountChfCents: 10000, requestedBy: "x\u0000" });
     expect((await storeAiTopUp(signedRequest(appliance, "POST", "/api/company-os/v1/store/ai-top-up", nul, { idempotencyKey: nul.idempotencyKey as string }))).status).toBe(400);
@@ -306,7 +315,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
       return holder.pool.query(sql, values);
     } };
     await expect(topUpByBox(client, { tenantId, instanceId: appliance.instanceId, amountChfCents: 10000, requestedBy: "Anna", openrouter: failing })).rejects.toThrow("the database refused the line");
-    expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: "monthly" });
+    expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: null });
   });
 
   it("security review: refuses a key in place of its hash, so no key is ever stored or sent in a path", async () => {
@@ -319,6 +328,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   it("security review: a top-up bought in the box is never recorded as Old School's administrator", async () => {
     await assign();
     await register();
+    await ledger();
     expect((await topUp(2000)).status).toBe(201);
     const line = (await holder.pool.query("SELECT created_by FROM company_os_invoice_items")).rows[0];
     const audit = (await holder.pool.query("SELECT administrator FROM company_os_plan_audit WHERE action='invoice_line_added'")).rows[0];
@@ -394,6 +404,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(calls).toEqual([]);
     await assign();
     await register();
+    await ledger();
     remote.delete(HASH);
     const answer = await topUp(2000);
     expect(answer).toEqual({ status: 404, body: { error: "openrouter_answered_404" } });
@@ -433,6 +444,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   it("tests review: a box keeps the top-up rate it got with its plan (like its box price); amounts and cap follow the plan", async () => {
     await assign();
     await register();
+    await ledger();
     await definePlan(holder.pool, { id: PLAN, name: "Truchsess box", boxChf: "100", earlyBirdCustomers: 0, earlyBirdPercent: "0", earlyBirdNote: null, topUpUsdPerChf: "1", topUpChoicesChf: "20", topUpCapChf: "40", freeMonths: 0, pricesExcludeVat: true, includes: ["Setup in our office"], administrator: ADMIN });
     expect((await plan()).aiAllowance.topUp).toEqual({ month: "2026-12", leftChfCents: 4000, choices: [{ chfCents: 2000, usdCents: 1600, allowed: true }] });
   });
@@ -471,6 +483,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   it("tests review: another month's plan answer offers no top-up; the key row keeps the limit after a top-up", async () => {
     await assign();
     await register();
+    await ledger();
     await sync();
     const january = (await (await storePlan(signedRequest(appliance, "GET", "/api/company-os/v1/store/plan?month=2027-01"))).json()) as { aiAllowance: Record<string, unknown> };
     expect(january.aiAllowance).toMatchObject({ managed: true, topUp: null });
@@ -497,6 +510,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   it("Codex P1: when the request's 'done' note fails after the purchase, the same request again returns the first answer and buys nothing", async () => {
     await assign();
     await register();
+    await ledger();
     await sync();
     const original = holder.pool.query.bind(holder.pool);
     let failed = false;
@@ -514,7 +528,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(failed).toBe(true);
     expect(first.status).not.toBe(201);
     const again = await topUp(2000, key);
-    expect(again).toEqual({ status: 201, body: { month: "2026-12", amountChfCents: 2000, usdCents: 1600, allowanceUsdCents: 4600 } });
+    expect(again).toEqual({ status: 201, body: { month: "2026-12", amountChfCents: 2000, usdCents: 1600, allowanceUsdCents: 4600, topUpBalanceUsdCents: 0 } });
     expect((await recorded()).topUps).toHaveLength(1);
     expect((await recorded()).lines).toHaveLength(1);
   });
@@ -558,6 +572,111 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await markBox(holder.pool, { tenantId, instanceId: appliance.instanceId, as: "client", administrator: ADMIN });
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
     expect(remote.get(HASH)).toEqual({ limit: 0, limit_reset: "monthly" });
+  });
+
+  // AI1 ledger (CEO, 1 Dec): top-ups carry over until used; the allowance is used first; at the contract's
+  // end the rest lapses to Old School, recorded, never refunded. The stub's key has a lifetime usage.
+  const spend = (usd: number) => usage.set(HASH, (usage.get(HASH) ?? 0) + usd);
+  const lapses = async () => (await holder.pool.query("SELECT amount_micro,period_month FROM company_os_ai_top_up_lapses")).rows.map((row) => [Number(row.amount_micro), String(new Date(row.period_month).toISOString()).slice(0, 7)]);
+
+  it("ledger: a box that says it can show it switches its key to no monthly reset; the limit is its lifetime usage plus the allowance", async () => {
+    await assign();
+    await register();
+    usage.set(HASH, 12.5);
+    expect(await sync()).toMatchObject({ state: "set", limitUsdCents: 3000 });
+    expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: "monthly" });
+    expect((await plan()).aiAllowance).toMatchObject({ ledger: false, topUp: null, topUpBalanceUsdCents: null });
+    await ledger();
+    expect(await sync()).toMatchObject({ state: "set", limitUsdCents: 4250, balanceUsdCents: 0 });
+    expect(remote.get(HASH)).toEqual({ limit: 42.5, limit_reset: null });
+    expect((await plan()).aiAllowance).toMatchObject({ ledger: true, topUpBalanceUsdCents: 0, topUp: { month: "2026-12" } });
+  });
+
+  it("ledger: a top-up bought on the 29th is still there on the 2nd; the allowance is used first; a partly used top-up keeps its rest", async () => {
+    await assign();
+    await register();
+    await ledger();
+    vi.setSystemTime(new Date("2026-12-29T10:00:00.000Z"));
+    await sync();
+    spend(10);
+    expect((await topUp(5000)).body).toMatchObject({ month: "2026-12", usdCents: 4000, topUpBalanceUsdCents: 0 });
+    expect(remote.get(HASH)).toEqual({ limit: 70, limit_reset: null });
+    // 2 Jan: December used USD 10 of its USD 30 allowance, none of the top-up; the USD 40 carry over
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ state: "set", month: "2027-01", balanceUsdCents: 4000 });
+    expect(remote.get(HASH)).toEqual({ limit: 10 + 30 + 40, limit_reset: null });
+    expect((await plan()).aiAllowance).toMatchObject({ topUpBalanceUsdCents: 4000 });
+    // January uses USD 50: USD 30 from the allowance first, USD 20 from the top-up; USD 20 are left
+    spend(50);
+    vi.setSystemTime(new Date("2027-02-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ month: "2027-02", balanceUsdCents: 2000 });
+    expect(remote.get(HASH)).toEqual({ limit: 60 + 30 + 20, limit_reset: null });
+  });
+
+  it("ledger: at the contract's end the unused top-up lapses to Old School: recorded with its date, no refund line, the key stops", async () => {
+    const assigned = await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(35);
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ balanceUsdCents: 3500 });
+    await endPlan(holder.pool, { boxPlanId: assigned.boxPlanId, graceDays: 0, administrator: ADMIN, reason: "contract ends", now: new Date("2027-01-20T00:00:00.000Z") });
+    spend(5);
+    vi.setSystemTime(new Date("2027-02-02T08:00:00.000Z"));
+    expect(await sync()).toEqual({ state: "stopped", month: "2027-02", limitUsdCents: 4000, balanceUsdCents: 0, lapsedUsdCents: 3500 });
+    expect(remote.get(HASH)).toEqual({ limit: 40, limit_reset: null });
+    expect(await lapses()).toEqual([[35_000_000, "2027-02"]]);
+    const lines = (await holder.pool.query("SELECT kind,amount_cents FROM company_os_invoice_items")).rows;
+    expect(lines).toEqual([{ kind: "ai_top_up", amount_cents: 5000 }]);
+    // the next day's sync records nothing more
+    vi.setSystemTime(new Date("2027-02-03T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ state: "unchanged", lapsedUsdCents: 0 });
+    expect(await lapses()).toHaveLength(1);
+  });
+
+  it("ledger: a refused limit at the month change writes nothing; the next sync rolls over with the same balance", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(10);
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    openRouterDown = "patch";
+    await expect(sync()).rejects.toMatchObject({ code: "openrouter_answered_500" });
+    const row = (await holder.pool.query("SELECT period_month,balance_micro FROM company_os_box_ai_keys")).rows[0];
+    expect([String(new Date(row.period_month).toISOString()).slice(0, 7), Number(row.balance_micro)]).toEqual(["2026-12", 0]);
+    expect(remote.get(HASH)).toEqual({ limit: 70, limit_reset: null });
+    openRouterDown = false;
+    spend(3); // used under December's limit while the sync failed: still December's spend
+    vi.setSystemTime(new Date("2027-01-03T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ month: "2027-01", balanceUsdCents: 4000 });
+    expect(remote.get(HASH)).toEqual({ limit: 13 + 30 + 40, limit_reset: null });
+  });
+
+  it("ledger: an overshoot past the limit (OpenRouter's last request) leaves a balance of 0, never below", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(75);
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ balanceUsdCents: 0 });
+    expect(remote.get(HASH)).toEqual({ limit: 75 + 30, limit_reset: null });
+  });
+
+  it("ledger: a test box or Old School's box never switches and is never touched", async () => {
+    await markBox(holder.pool, { tenantId, instanceId: appliance.instanceId, as: "test", administrator: ADMIN });
+    await assign();
+    await register();
+    await ledger();
+    calls = [];
+    expect(await sync()).toEqual({ state: "marked" });
+    expect(calls).toEqual([]);
+    expect((await plan()).aiAllowance).toMatchObject({ ledger: false, topUp: null });
   });
 
   it("the migration is additive and safe, holds no amounts, and the code names no price", () => {

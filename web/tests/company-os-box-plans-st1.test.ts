@@ -238,7 +238,7 @@ describe("ST1 plans: what Old School invoices per box", () => {
     expect([body.ready, body.message, body.netCents, body.vatCents, body.totalCents]).toEqual([true, null, 44750, 3625, 48375]);
     // the month's allowance: USD 30 for each of the two workflows and USD 20 from the top-up; the top-ups bought in CHF
     // AI1: no key registered, so the store does not hold this box's limit and offers no top-up
-    expect(body.aiAllowance).toEqual({ usdCents: 8000, topUpChfCents: 2000, managed: false, topUp: null });
+    expect(body.aiAllowance).toEqual({ usdCents: 8000, topUpChfCents: 2000, managed: false, topUp: null, ledger: false, topUpBalanceUsdCents: null });
     expect(JSON.stringify(body.lines)).not.toMatch(/allowanceUsd|usd/i);
     expect(JSON.stringify(body)).not.toContain(tenantId);
     expect((await storePlan(signedRequest(appliance, "GET", "/api/company-os/v1/store/plan?month=2027-13"))).status).toBe(400);

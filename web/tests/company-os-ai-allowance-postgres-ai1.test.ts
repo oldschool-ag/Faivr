@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 const holder = vi.hoisted(() => ({ pool: null as unknown as import("pg").Pool }));
 vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 import { assignPlan, definePlan, planList, setPlanFunction, setVatRate } from "@/lib/companyOs/boxPlans.mjs";
-import { registerAiKey, topUpByBox, topUpOffer } from "@/lib/companyOs/aiAllowance.mjs";
+import { enableLedger, registerAiKey, topUpByBox, topUpOffer } from "@/lib/companyOs/aiAllowance.mjs";
 import { topUpForAppliance } from "@/lib/companyOs/privateStore";
 import { applyStoreMigrations, readMigrations } from "../scripts/run-store-migrations.mjs";
 
@@ -35,11 +35,15 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
   const limits: number[] = [];
 
   /** OpenRouter, slow enough that a second top-up arrives while the first is still asking. */
+  // AI1 ledger: the key's lifetime usage stays 0 here, so its limit is the box's allowance this month
+  let remoteLimitMicro: number | null = null;
   const openrouter = (refuse = false) => ({
-    setMonthlyLimit: async (_hash: string, usdCents: number) => {
+    get: async () => ({ limitMicro: remoteLimitMicro, usageMicro: 0, limitReset: null }),
+    setLedgerLimit: async (_hash: string, micro: number) => {
       await new Promise((resolve) => setTimeout(resolve, 150));
       if (refuse) throw Object.assign(new Error("openrouter_answered_500"), { code: "openrouter_answered_500" });
-      limits.push(usdCents);
+      remoteLimitMicro = micro;
+      limits.push(micro / 10_000);
     },
   });
 
@@ -67,6 +71,7 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
     await setPlanFunction(admin, { planId: PLAN, bundleId: "customers", granted: true, administrator: ADMIN });
     await assignPlan(admin, { tenantId, instanceId: box, planId: PLAN, startsOn: "2026-12-01", administrator: ADMIN, now: new Date("2026-11-30T12:00:00.000Z") });
     await registerAiKey(admin, { tenantId, instanceId: box, keyHash: "box1hash0123456789abcdef", administrator: ADMIN });
+    await enableLedger(admin, { tenantId, instanceId: box });
   });
 
   afterAll(async () => {
@@ -125,14 +130,15 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
     await admin.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem','box 2',now())", [tenantId, other]);
     await assignPlan(admin, { tenantId, instanceId: other, planId: PLAN, startsOn: "2026-12-01", administrator: ADMIN, now: new Date("2026-11-30T12:00:00.000Z") });
     await registerAiKey(admin, { tenantId, instanceId: other, keyHash: "box2hash0123456789abcdef", administrator: ADMIN });
+    await enableLedger(admin, { tenantId, instanceId: other });
     holder.pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}`, max: 4 });
     vi.stubEnv("OPENROUTER_MANAGEMENT_KEY", "management-key-for-the-test");
     vi.stubEnv("OPENROUTER_API_BASE", "");
     const patched: number[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       await new Promise((resolve) => setTimeout(resolve, 200));
-      patched.push(Math.round(JSON.parse(String(init?.body)).limit * 100));
-      return Response.json({ data: {} });
+      if (init?.method === "PATCH") patched.push(Math.round(JSON.parse(String(init?.body)).limit * 100));
+      return Response.json({ data: { usage: 0, limit_reset: null } });
     }));
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW);

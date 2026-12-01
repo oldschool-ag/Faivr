@@ -8,7 +8,7 @@ import { isPublicSlot, type PublicSlot } from "@/lib/publicCatalogData";
 import type { BundleImage } from "./bundleImages";
 import { applyDueSubscriptionDates, subscriptionAccess } from "./subscriptionOrders.mjs";
 import { boxPlanView, currentMonth } from "./boxPlans.mjs";
-import { aiManaged, topUpByBox, topUpOffer } from "./aiAllowance.mjs";
+import { aiManaged, enableLedger, ledgerView, topUpByBox, topUpOffer } from "./aiAllowance.mjs";
 import { openRouterKeys } from "./openrouterKeys.mjs";
 
 /**
@@ -430,14 +430,18 @@ export type BundleSubscriptionRow = {
 };
 
 /** ST1 plans: the box's plan and the month's lines, the same ones Old School invoices from. */
-export async function boxPlanForAppliance(tenantId: string, instanceId: string, month?: string, client?: Queryable, now = new Date()) {
+export async function boxPlanForAppliance(tenantId: string, instanceId: string, month?: string, client?: Queryable, now = new Date(), options: { ledger?: boolean } = {}) {
+  // AI1 ledger: a box that can show its top-up balance says so (store/plan?ai=ledger); from then on its
+  // key carries top-ups over and it is offered top-ups
+  if (options.ledger) await enableLedger(db(client), { tenantId, instanceId, now });
   const view = await boxPlanView(db(client), { tenantId, instanceId, month, now });
   // AI1: whether the store holds this box's key limit (the box then locks its own limit to the
   // allowance), and what its administrator may top up this month (the current month only)
   const current = view.month === currentMonth(now);
   const managed = await aiManaged(db(client), { tenantId, instanceId, now });
   const topUp = current && managed ? await topUpOffer(db(client), { tenantId, instanceId, now }) : null;
-  return { ...view, aiAllowance: { ...view.aiAllowance, managed, topUp } };
+  const ledger = await ledgerView(db(client), { tenantId, instanceId });
+  return { ...view, aiAllowance: { ...view.aiAllowance, managed, topUp, ...ledger } };
 }
 
 /**
