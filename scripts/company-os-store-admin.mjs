@@ -67,6 +67,7 @@
 //   register-ai-key   --tenant <uuid> --instance <uuid> --hash <the key's hash from OpenRouter> --by <admin> [--label "box 3"]
 //                     registering a new key for a box takes the old one off: the day's sync sets the old key to 0
 //   unregister-ai-key --tenant <uuid> --instance <uuid> --by <admin>
+//                     a box on the AI ledger is settled first: type the OpenRouter management key at a hidden prompt
 //                     a re-enrolled or returned box: the key is stopped (limit 0) by the day's sync, unless it is
 //                     registered again first (for the re-enrolled box's new id)
 //   ai-keys           the registered keys: box, label, the limit the store last set and when (no key, no hash);
@@ -270,7 +271,9 @@ try {
   } else if (command === "register-ai-key") {
     console.log(JSON.stringify({ aiKey: await registerAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), keyHash: need("hash"), label: options.label ?? null, administrator: need("by") }) }));
   } else if (command === "unregister-ai-key") {
-    console.log(JSON.stringify({ aiKey: await unregisterAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), administrator: need("by") }) }));
+    // a box on the ledger is settled first (this month's top-ups and spend): that needs the management key
+    const openrouter = openRouterKeys();
+    console.log(JSON.stringify({ aiKey: await unregisterAiKey(client, { tenantId: need("tenant"), instanceId: need("instance"), administrator: need("by"), openrouter: openrouter.configured ? openrouter : undefined }) }));
   } else if (command === "ai-keys") {
     console.log(JSON.stringify({ aiKeys: await aiKeys(client) }, null, 2));
   } else if (command === "ai-limit-sync") {

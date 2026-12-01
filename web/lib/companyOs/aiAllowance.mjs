@@ -107,27 +107,28 @@ export async function registerAiKey(db, input) {
   if (previous.rowCount && previous.rows[0].key_hash !== hash) await retire(db, previous.rows[0].key_hash, tenantId, instanceId, admin, now, { balance: 0, ledgerSince: null });
   // the same key registered again (a re-enrolled box taking it along) is no longer one to stop, and brings
   // its box's balance and ledger with it (ledger review 6)
-  const carried = (await db.query("SELECT balance_micro,ledger_since FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash])).rows[0];
+  const carried = (await db.query("SELECT balance_micro,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash])).rows[0];
   await db.query("DELETE FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash]);
   // a key registered (again) starts its own period: the snapshot is taken from it at the next sync
   await db.query(
-    "INSERT INTO company_os_box_ai_keys(tenant_id,instance_id,key_hash,label,registered_by,registered_at,balance_micro,ledger_since) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(tenant_id,instance_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,label=EXCLUDED.label,registered_by=EXCLUDED.registered_by,registered_at=EXCLUDED.registered_at,limit_usd_cents=NULL,limit_set_at=NULL,period_month=NULL,usage_snapshot_micro=NULL,limit_micro=NULL",
-    [tenantId, instanceId, hash, label, admin, now, Number(carried?.balance_micro ?? 0), carried?.ledger_since ?? null],
+    "INSERT INTO company_os_box_ai_keys(tenant_id,instance_id,key_hash,label,registered_by,registered_at,balance_micro,ledger_since,period_month,usage_snapshot_micro) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(tenant_id,instance_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,label=EXCLUDED.label,registered_by=EXCLUDED.registered_by,registered_at=EXCLUDED.registered_at,limit_usd_cents=NULL,limit_set_at=NULL,period_month=NULL,usage_snapshot_micro=NULL,limit_micro=NULL",
+    // a key taken along by a re-enrolled box goes on from where it stood when it was settled (Codex P2)
+    [tenantId, instanceId, hash, label, admin, now, Number(carried?.balance_micro ?? 0), carried?.ledger_since ?? null, carried?.period_month ?? null, carried?.usage_snapshot_micro ?? null],
   );
   await aiAudit(db, tenantId, instanceId, "ai_key_registered", admin, { label }, now);
   return { tenantId, instanceId, label };
 }
 
 async function retire(db, hash, tenantId, instanceId, admin, now, carry) {
-  await db.query("INSERT INTO company_os_retired_ai_keys(key_hash,tenant_id,instance_id,retired_by,retired_at,stopped_at,balance_micro,ledger_since) VALUES($1,$2,$3,$4,$5,NULL,$6,$7) ON CONFLICT(key_hash) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,instance_id=EXCLUDED.instance_id,retired_by=EXCLUDED.retired_by,retired_at=EXCLUDED.retired_at,stopped_at=NULL,balance_micro=EXCLUDED.balance_micro,ledger_since=EXCLUDED.ledger_since",
-    [hash, tenantId, instanceId, admin, now, carry.balance, carry.ledgerSince]);
+  await db.query("INSERT INTO company_os_retired_ai_keys(key_hash,tenant_id,instance_id,retired_by,retired_at,stopped_at,balance_micro,ledger_since,period_month,usage_snapshot_micro) VALUES($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9) ON CONFLICT(key_hash) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,instance_id=EXCLUDED.instance_id,retired_by=EXCLUDED.retired_by,retired_at=EXCLUDED.retired_at,stopped_at=NULL,balance_micro=EXCLUDED.balance_micro,ledger_since=EXCLUDED.ledger_since,period_month=EXCLUDED.period_month,usage_snapshot_micro=EXCLUDED.usage_snapshot_micro",
+    [hash, tenantId, instanceId, admin, now, carry.balance, carry.ledgerSince, carry.period ? `${carry.period}-01` : null, carry.snapshot ?? null]);
 }
 
 /**
  * Takes a box's key off the store (a re-enrolled box, a box given back). The key is stopped (limit 0)
  * by the day's sync, unless it is registered again first (for the box's new id).
  * @param {Db} db
- * @param {{ tenantId: unknown; instanceId: unknown; administrator: unknown; now?: Date }} input
+ * @param {{ tenantId: unknown; instanceId: unknown; administrator: unknown; now?: Date; openrouter?: any }} input
  */
 export async function unregisterAiKey(db, input) {
   const tenantId = boxId(input.tenantId, "tenant");
@@ -136,11 +137,24 @@ export async function unregisterAiKey(db, input) {
   const now = input.now ?? new Date();
   // the same lock as a registration of this box, so the two never cross
   await db.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
-  const key = await db.query("SELECT key_hash,balance_micro,ledger_since FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
+  const key = await db.query("SELECT key_hash,balance_micro,ledger_since,period_month,usage_snapshot_micro FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
   if (!key.rowCount) throw new OrderError("ai_key_not_registered", 404);
+  const row = key.rows[0];
+  let carry = { balance: Number(row.balance_micro ?? 0), ledgerSince: row.ledger_since ?? null, period: null, snapshot: null };
+  if (row.ledger_since && row.period_month && row.usage_snapshot_micro !== null && row.usage_snapshot_micro !== undefined) {
+    // Codex P2: settle the box's current period first (this month's top-ups and spend), with a reading of
+    // the key: the settled balance goes with the key, and the key goes on from where it stood now
+    if (!input.openrouter || input.openrouter.configured === false) throw new OrderError("ai_key_settle_needs_management_key", 409);
+    const state = await ledgerState(db, row, { tenantId, instanceId, now, openrouter: input.openrouter });
+    const spentNow = Math.max(0, state.remote.usageMicro - state.snapshot);
+    const fromTopUps = Math.max(0, spentNow - state.allowanceMicro);
+    const settled = state.hasPlan ? Math.max(0, state.balance + state.topUpMicro - fromTopUps) : 0;
+    if (state.lapseMicro > 0) await writeLedger(db, tenantId, instanceId, state, now, admin);
+    carry = { balance: settled, ledgerSince: row.ledger_since, period: state.period, snapshot: state.remote.usageMicro };
+  }
   // the box's balance goes with the key (ledger review 6): back onto the box if the key is registered again,
   // a lapse with a record if the day's job stops it
-  await retire(db, key.rows[0].key_hash, tenantId, instanceId, admin, now, { balance: Number(key.rows[0].balance_micro ?? 0), ledgerSince: key.rows[0].ledger_since ?? null });
+  await retire(db, row.key_hash, tenantId, instanceId, admin, now, carry);
   await db.query("DELETE FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
   await aiAudit(db, tenantId, instanceId, "ai_key_unregistered", admin, {}, now);
   return { tenantId, instanceId, unregistered: true };

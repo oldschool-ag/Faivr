@@ -754,7 +754,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await topUp(5000);
     vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
     expect(await sync()).toMatchObject({ balanceUsdCents: 4000 });
-    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN });
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
     // the box was given back: the day's job stops the key and records the lapse
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
     expect(await lapses()).toEqual([[40_000_000, "2027-01"]]);
@@ -768,7 +768,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await topUp(5000);
     vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
     await sync();
-    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN });
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
     const reEnrolled = randomUUID();
     await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k2','pem','box 1 again',now())", [tenantId, reEnrolled]);
     await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN });
@@ -776,6 +776,37 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect([Number(row.balance_micro), Boolean(row.ledger_since)]).toEqual([40_000_000, true]);
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 0 });
     expect(await lapses()).toEqual([]);
+  });
+
+  it("Codex P2 (ledger): unregister settles this month first: a top-up bought this month goes along (re-enrolment) or lapses with a record", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(35); // USD 30 from the allowance, USD 5 from this month's top-up: USD 35 are left
+    await expect(unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_settle_needs_management_key" });
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    const retired = (await holder.pool.query("SELECT balance_micro FROM company_os_retired_ai_keys WHERE key_hash=$1", [HASH])).rows[0];
+    expect(Number(retired.balance_micro)).toBe(35_000_000);
+    // re-enrolled the same day: the key goes on from where it stood, with its USD 35
+    const reEnrolled = randomUUID();
+    await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k2','pem','box 1 again',now())", [tenantId, reEnrolled]);
+    await assign(reEnrolled);
+    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN });
+    expect(await syncAiLimit(holder.pool, { tenantId, instanceId: reEnrolled, openrouter: openRouterKeys() })).toMatchObject({ balanceUsdCents: 3500 });
+    expect(remote.get(HASH)).toEqual({ limit: 35 + 30 + 35, limit_reset: null });
+  });
+
+  it("Codex P2 (ledger): a key unregistered with a top-up bought this month and then stopped records the lapse of what was left", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
+    expect(await lapses()).toEqual([[40_000_000, "2026-12"]]);
   });
 
   it("ledger review 7: a top-up that fails after OpenRouter took it puts back a key that was still monthly as monthly", async () => {
