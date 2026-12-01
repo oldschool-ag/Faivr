@@ -1135,6 +1135,99 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(NEW)).toEqual({ limit: 60, limit_reset: null });
   });
 
+  const auditOf = async (action: string) => (await holder.pool.query("SELECT detail FROM company_os_ai_audit WHERE action=$1 ORDER BY created_at", [action])).rows.map((row) => (typeof row.detail === "string" ? JSON.parse(row.detail) : row.detail));
+
+  it("Codex P2 (round 6): a ledger key deleted at OpenRouter is replaced, settled from the store's last stored reading", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(10); // not seen by the store before the key is deleted
+    remote.delete(HASH);
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    // the stored reading: the period's start, nothing used since; USD 30 allowance + USD 40 top-up on the new key
+    expect(await sync()).toMatchObject({ state: "set", balanceUsdCents: 0 });
+    expect(remote.get(NEW)).toEqual({ limit: 70, limit_reset: null });
+    expect((await auditOf("ai_key_registered")).at(-1)).toMatchObject({ oldKeyDeletedAtOpenRouter: true, settledFrom: "stored reading" });
+  });
+
+  it("Codex P2 (round 6): a ledger key deleted at OpenRouter is unregistered, and the day's job stops it from the stored reading", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    remote.delete(HASH);
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1, failed: 0 });
+    expect(await lapses()).toEqual([[40_000_000, "2026-12"]]);
+    expect((await auditOf("ai_key_stopped")).at(-1)).toMatchObject({ ledger: true, deletedAtOpenRouter: true, settledFrom: "stored reading" });
+  });
+
+  it("Codex P2 (round 6): a ledger key deleted at OpenRouter is revoked at once", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    remote.delete(HASH);
+    expect(await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys(), revoke: true })).toMatchObject({ stopped: true });
+    expect((await auditOf("ai_key_stopped")).at(-1)).toMatchObject({ deletedAtOpenRouter: true });
+  });
+
+  it("Codex P2 (round 6): the day's sync of a registered key deleted at OpenRouter still fails loudly (the box needs a new key)", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    remote.delete(HASH);
+    await expect(sync()).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("state table: a box given back after a plain unregister: its waiting key is registered again, then revoked at once", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    await expect(unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys(), revoke: true })).rejects.toMatchObject({ code: "ai_key_not_registered" });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN });
+    expect(await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys(), revoke: true })).toMatchObject({ stopped: true });
+    expect(remote.get(HASH)).toMatchObject({ limit: 0 });
+    expect(await lapses()).toEqual([[40_000_000, "2026-12"]]);
+  });
+
+  it("state table: a key deleted at OpenRouter is not taken along to a re-enrolled box (404); it is replaced on the old id first", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    remote.delete(HASH);
+    const reEnrolled = randomUUID();
+    await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k2','pem','box 1 again',now())", [tenantId, reEnrolled]);
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("state table: a ledger key deleted at OpenRouter and replaced after a month change keeps the box's top-up (stored reading)", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    remote.delete(HASH);
+    vi.setSystemTime(new Date("2027-01-05T08:00:00.000Z"));
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect(await sync()).toMatchObject({ month: "2027-01", balanceUsdCents: 4000 });
+    expect(remote.get(NEW)).toEqual({ limit: 30 + 40, limit_reset: null });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

@@ -132,6 +132,7 @@ export async function registerAiKey(db, input) {
   if (closed) throw new OrderError("ai_key_month_closed", 409);
   let replaced = null;
   let stopNow = null;
+  let oldDeleted = false;
   if (previous.rowCount && previous.rows[0].key_hash !== hash) {
     const old = previous.rows[0];
     if (old.ledger_since && old.period_month && old.usage_snapshot_micro !== null && old.usage_snapshot_micro !== undefined) {
@@ -139,7 +140,10 @@ export async function registerAiKey(db, input) {
       // the old key's spend in the period is read and counted against the new key from its first use, so
       // the new key never gets a fresh month (both keys are read; needs the management key)
       if (!input.openrouter || input.openrouter.configured === false) throw new OrderError("ai_key_settle_needs_management_key", 409);
-      const state = await ledgerState(db, old, { tenantId, instanceId, now, openrouter: input.openrouter });
+      // an old key deleted at OpenRouter is read from the store's last stored reading (Codex P2, round 6);
+      // the new key must then read with the same management key, so a 404 of another account never passes
+      const state = await ledgerState(db, old, { tenantId, instanceId, now, openrouter: input.openrouter, deletedOk: true });
+      if (state.remote.deleted) oldDeleted = true;
       if (state.lapseMicro > 0) await writeLedger(db, tenantId, instanceId, state, now, admin);
       const spentOld = Math.max(0, state.remote.usageMicro - state.snapshot);
       const fresh = await input.openrouter.get(hash);
@@ -186,8 +190,12 @@ export async function registerAiKey(db, input) {
     await db.query("UPDATE company_os_box_ai_keys SET period_month=$3,usage_snapshot_micro=$4,balance_micro=$5 WHERE tenant_id=$1 AND instance_id=$2",
       [tenantId, instanceId, `${replaced.period}-01`, replaced.snapshot, replaced.balance]);
   }
-  await aiAudit(db, tenantId, instanceId, "ai_key_registered", admin, { label }, now);
-  if (stopNow) {
+  await aiAudit(db, tenantId, instanceId, "ai_key_registered", admin, oldDeleted ? { label, oldKeyDeletedAtOpenRouter: true, settledFrom: "stored reading" } : { label }, now);
+  if (stopNow && oldDeleted) {
+    // already gone at OpenRouter: nothing to stop
+    await db.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [stopNow, now]);
+    await aiAudit(db, tenantId, instanceId, "ai_key_stopped", admin, { replaced: true, deletedAtOpenRouter: true }, now);
+  } else if (stopNow) {
     // the last step: a refusal at OpenRouter fails the registration (nothing of it is kept); a failure after
     // it leaves the old key stopped while still registered, and the next sync sets its limit again
     await db.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [stopNow, now]);
@@ -230,13 +238,16 @@ export async function unregisterAiKey(db, input) {
   if (revoke && (!input.openrouter || input.openrouter.configured === false)) throw new OrderError("ai_key_revoke_needs_management_key", 409);
   const row = key.rows[0];
   let carry = { balance: Number(row.balance_micro ?? 0), ledgerSince: row.ledger_since ?? null, period: null, snapshot: null };
+  let unregisteredDeleted = false;
   if (ledgerRow(row)) {
     // Codex P2: the box's period is brought up to this month first, with a reading of the key (a month
     // change the sync has not seen yet). Codex P2 (round 4): the key keeps that month as it is (period,
     // snapshot, balance carried in); it is settled (this month's top-ups and spend) only when another box
     // takes it along or the day's job stops it, so the same box taking it back counts nothing twice
     if (!input.openrouter || input.openrouter.configured === false) throw new OrderError("ai_key_settle_needs_management_key", 409);
-    const state = await ledgerState(db, row, { tenantId, instanceId, now, openrouter: input.openrouter });
+    // a key deleted at OpenRouter is taken off from the store's last stored reading (Codex P2, round 6)
+    const state = await ledgerState(db, row, { tenantId, instanceId, now, openrouter: input.openrouter, deletedOk: true });
+    if (state.remote.deleted) unregisteredDeleted = true;
     if (state.lapseMicro > 0) await writeLedger(db, tenantId, instanceId, state, now, admin);
     carry = { balance: state.balance, ledgerSince: row.ledger_since, period: state.period, snapshot: state.snapshot };
   }
@@ -244,7 +255,7 @@ export async function unregisterAiKey(db, input) {
   // a lapse with a record if the day's job stops it
   await retire(db, row.key_hash, tenantId, instanceId, admin, now, carry);
   await db.query("DELETE FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
-  await aiAudit(db, tenantId, instanceId, "ai_key_unregistered", admin, revoke ? { revoke: true } : {}, now);
+  await aiAudit(db, tenantId, instanceId, "ai_key_unregistered", admin, { ...(revoke ? { revoke: true } : {}), ...(unregisteredDeleted ? { deletedAtOpenRouter: true, settledFrom: "stored reading" } : {}) }, now);
   // a marked box (test, Old School's own) is never touched; its key waits on the list as before
   if (revoke) {
     // round 6 review: said plainly when nothing was stopped
@@ -266,16 +277,25 @@ export async function unregisterAiKey(db, input) {
 async function stopRetired(db, hash, kept, { now, actor, openrouter }) {
   const tenantId = String(kept.tenant_id);
   const instanceId = String(kept.instance_id);
-  const lapsed = ledgerRow(kept)
-    ? (await settledBalance(db, { ...kept, key_hash: hash }, { tenantId, instanceId, now, openrouter })).balanceMicro
-    : Number(kept.balance_micro ?? 0);
+  const settled = ledgerRow(kept) ? await settledBalance(db, { ...kept, key_hash: hash }, { tenantId, instanceId, now, openrouter, deletedOk: true }) : null;
+  const lapsed = settled ? settled.balanceMicro : Number(kept.balance_micro ?? 0);
   await db.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [hash, now]);
   if (lapsed > 0) {
     await db.query("INSERT INTO company_os_ai_top_up_lapses(id,tenant_id,instance_id,amount_micro,period_month,lapsed_at) VALUES($1,$2,$3,$4,$5,$6)",
       [randomUUID(), tenantId, instanceId, lapsed, `${currentMonth(now)}-01`, now.toISOString()]);
   }
-  await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, ledgerRow(kept) ? { ledger: true, periodMonth: monthLabelOf(kept.period_month), lapsedMicro: lapsed } : {}, now);
-  await openrouter.setMonthlyLimit(hash, 0);
+  // a key OpenRouter no longer knows is already stopped for good (Codex P2, round 6)
+  let deleted = Boolean(settled?.deleted);
+  if (!deleted) {
+    try {
+      await openrouter.setMonthlyLimit(hash, 0);
+    } catch (error) {
+      if (!(error && error.status === 404)) throw error;
+      deleted = true;
+    }
+  }
+  const gone = deleted ? { deletedAtOpenRouter: true, settledFrom: "stored reading" } : {};
+  await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, ledgerRow(kept) ? { ledger: true, periodMonth: monthLabelOf(kept.period_month), lapsedMicro: lapsed, ...gone } : gone, now);
 }
 
 /** The registered keys with their last limit (never a key). @param {Db} db */
@@ -331,6 +351,20 @@ function monthsBetween(from, until) {
   return months;
 }
 
+/**
+ * Reads a key at OpenRouter. With `stored` (supervisor, 1 Dec: Codex P2 round 6), a key OpenRouter no
+ * longer knows (404: deleted there, a leaked key) is read as the store last stored it, its usage at the
+ * period's start, nothing used since: so it can still be replaced, taken off and stopped. Recorded as such.
+ */
+async function readKey(openrouter, hash, stored) {
+  try {
+    return { ...(await openrouter.get(hash)), deleted: false };
+  } catch (error) {
+    if (!stored || !(error && error.status === 404)) throw error;
+    return { limitMicro: null, usageMicro: stored.usageMicro, usageMonthlyMicro: null, limitReset: null, deleted: true };
+  }
+}
+
 /** A key row on the ledger with its period started. */
 function ledgerRow(row) {
   return Boolean(row.ledger_since && row.period_month && row.usage_snapshot_micro !== null && row.usage_snapshot_micro !== undefined);
@@ -344,13 +378,13 @@ function ledgerRow(row) {
  * @param {Db} db
  */
 async function settledBalance(db, key, input) {
-  const remote = await input.openrouter.get(key.key_hash);
+  const remote = await readKey(input.openrouter, key.key_hash, input.deletedOk ? { usageMicro: Number(key.usage_snapshot_micro) } : null);
   if (remote.usageMicro === null) throw new OrderError("openrouter_usage_missing", 502);
   const current = currentMonth(input.now);
   const { allowanceMicro, topUpMicro } = await monthParts(db, input.tenantId, input.instanceId, monthLabelOf(key.period_month) ?? current);
   const spent = Math.max(0, remote.usageMicro - Number(key.usage_snapshot_micro));
   const balanceMicro = Math.max(0, Number(key.balance_micro ?? 0) + topUpMicro - Math.max(0, spent - allowanceMicro));
-  return { balanceMicro, usageMicro: remote.usageMicro, period: current };
+  return { balanceMicro, usageMicro: remote.usageMicro, period: current, deleted: remote.deleted };
 }
 
 /**
@@ -368,7 +402,7 @@ async function settledBalance(db, key, input) {
  */
 async function ledgerState(db, key, input) {
   const current = currentMonth(input.now);
-  const remote = await input.openrouter.get(key.key_hash);
+  const remote = await readKey(input.openrouter, key.key_hash, input.deletedOk && ledgerRow(key) ? { usageMicro: Number(key.usage_snapshot_micro) } : null);
   if (remote.usageMicro === null) throw new OrderError("openrouter_usage_missing", 502);
   let period = monthLabelOf(key.period_month);
   let snapshot = key.usage_snapshot_micro === null || key.usage_snapshot_micro === undefined ? null : Number(key.usage_snapshot_micro);
