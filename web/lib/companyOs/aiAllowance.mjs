@@ -131,6 +131,7 @@ export async function registerAiKey(db, input) {
   });
   if (closed) throw new OrderError("ai_key_month_closed", 409);
   let replaced = null;
+  let stopNow = null;
   if (previous.rowCount && previous.rows[0].key_hash !== hash) {
     const old = previous.rows[0];
     if (old.ledger_since && old.period_month && old.usage_snapshot_micro !== null && old.usage_snapshot_micro !== undefined) {
@@ -147,6 +148,9 @@ export async function registerAiKey(db, input) {
     }
     // the old key is stopped; the box's balance stays on the box (ledger review 1)
     await retire(db, old.key_hash, tenantId, instanceId, admin, now, { balance: 0, ledgerSince: null });
+    // Codex security P2 (round 5): with the management key at hand the old key is stopped at once (last,
+    // below), so the box cannot spend its rest on both keys until the day's job; never on a marked box
+    if (input.openrouter && input.openrouter.configured !== false && !(await mark(db, tenantId, instanceId))) stopNow = old.key_hash;
   }
   // the same key registered again (a re-enrolled box taking it along) is no longer one to stop, and brings
   // its box's balance and ledger with it (ledger review 6). Claimed in one step (Codex P2, round 2): only a
@@ -161,6 +165,9 @@ export async function registerAiKey(db, input) {
     if (!input.openrouter || input.openrouter.configured === false) throw new OrderError("ai_key_settle_needs_management_key", 409);
     const settled = await settledBalance(db, { ...carried, key_hash: hash }, { tenantId: String(carried.tenant_id), instanceId: String(carried.instance_id), now, openrouter: input.openrouter });
     carry = { balance: settled.balanceMicro, ledgerSince: carried.ledger_since, period: `${settled.period}-01`, snapshot: settled.usageMicro };
+    // round 5 review: the old box id's month went along with the key and is closed there, as at a stop
+    // (its audit line names the month, so that id takes no new key for it)
+    await aiAudit(db, String(carried.tenant_id), String(carried.instance_id), "ai_key_stopped", admin, { ledger: true, periodMonth: monthLabelOf(carried.period_month), movedTo: instanceId }, now);
   }
   // Codex P2 (round 3): the same key registered again for the same box (a new label) changes only the label
   // and who registered it; its month (period, snapshot, balance, limit) stays as it is
@@ -180,6 +187,13 @@ export async function registerAiKey(db, input) {
       [tenantId, instanceId, `${replaced.period}-01`, replaced.snapshot, replaced.balance]);
   }
   await aiAudit(db, tenantId, instanceId, "ai_key_registered", admin, { label }, now);
+  if (stopNow) {
+    // the last step: a refusal at OpenRouter fails the registration (nothing of it is kept); a failure after
+    // it leaves the old key stopped while still registered, and the next sync sets its limit again
+    await db.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [stopNow, now]);
+    await aiAudit(db, tenantId, instanceId, "ai_key_stopped", admin, { replaced: true }, now);
+    await input.openrouter.setMonthlyLimit(stopNow, 0);
+  }
   return { tenantId, instanceId, label };
 }
 

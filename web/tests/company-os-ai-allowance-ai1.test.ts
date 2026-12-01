@@ -983,6 +983,41 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(NEW)).toEqual({ limit: 30, limit_reset: null });
   });
 
+  it("Codex security P2 (round 5): a replaced ledger key is stopped at once, so the box cannot spend its rest on both keys", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(10);
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect(remote.get(HASH)).toMatchObject({ limit: 0 });
+    expect((await holder.pool.query("SELECT stopped_at FROM company_os_retired_ai_keys WHERE key_hash=$1", [HASH])).rows[0].stopped_at).not.toBeNull();
+    // the day's job has nothing left to stop
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 0 });
+    expect(remote.get(NEW)).toEqual({ limit: 30 + 40 - 10, limit_reset: null });
+  });
+
+  it("round 5 review: a box whose ledger key another box took along this month takes no new key until next month", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(10);
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    const reEnrolled = randomUUID();
+    await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k2','pem','box 1 again',now())", [tenantId, reEnrolled]);
+    await assign(reEnrolled);
+    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() });
+    // the old id's month went along with its key: it is not started a second time there
+    const NEW = "box1laterkey0123456789ab";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();
