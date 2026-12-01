@@ -494,13 +494,13 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect((await aiKeys(holder.pool))[0].limitUsdCents).toBe(4600);
   });
 
-  it("tests review: registering refuses a revoked box; registering again clears the stored limit; a test box is not touched", async () => {
+  it("tests review: registering refuses a revoked box; registering the same key again keeps the stored limit (Codex P2, round 3); a test box is not touched", async () => {
     await assign();
     await register();
     await sync();
     expect(await keyRow()).toBe(3000);
     await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN });
-    expect(await keyRow()).toBeNull();
+    expect(await keyRow()).toBe(3000);
     const revoked = randomUUID();
     await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at,revoked_at) VALUES($1,$2,'k','pem','gone',now(),now())", [tenantId, revoked]);
     await expect(registerAiKey(holder.pool, { tenantId, instanceId: revoked, keyHash: "otherhash0123456789ab", administrator: ADMIN })).rejects.toMatchObject({ code: "box_not_enrolled" });
@@ -825,6 +825,11 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
     await sync();
     expect(remote.get(NEW)).toEqual({ limit: 20, limit_reset: null });
+    // Codex P2 (round 3): registering the same key again (a new label) changes nothing of the month
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, label: "box 1, new label", administrator: ADMIN });
+    await sync();
+    expect(remote.get(NEW)).toEqual({ limit: 20, limit_reset: null });
+    expect((await aiKeys(holder.pool))[0]).toMatchObject({ label: "box 1, new label" });
     // what the new key uses next counts on: USD 15 more, USD 5 left
     usage.set(NEW, 15);
     vi.setSystemTime(new Date("2027-02-02T08:00:00.000Z"));

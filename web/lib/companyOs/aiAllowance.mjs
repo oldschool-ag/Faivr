@@ -125,6 +125,13 @@ export async function registerAiKey(db, input) {
   // its box's balance and ledger with it (ledger review 6). Claimed in one step (Codex P2, round 2): only a
   // retirement this registration actually removes is carried, never one the day's job has just stopped
   const carried = (await db.query("DELETE FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL RETURNING balance_micro,ledger_since,period_month,usage_snapshot_micro", [hash])).rows[0];
+  // Codex P2 (round 3): the same key registered again for the same box (a new label) changes only the label
+  // and who registered it; its month (period, snapshot, balance, limit) stays as it is
+  if (previous.rowCount && previous.rows[0].key_hash === hash) {
+    await db.query("UPDATE company_os_box_ai_keys SET label=$3,registered_by=$4,registered_at=$5 WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId, label, admin, now]);
+    await aiAudit(db, tenantId, instanceId, "ai_key_registered", admin, { label, sameKey: true }, now);
+    return { tenantId, instanceId, label };
+  }
   // a key registered (again) starts its own period: the snapshot is taken from it at the next sync
   await db.query(
     "INSERT INTO company_os_box_ai_keys(tenant_id,instance_id,key_hash,label,registered_by,registered_at,balance_micro,ledger_since,period_month,usage_snapshot_micro) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(tenant_id,instance_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,label=EXCLUDED.label,registered_by=EXCLUDED.registered_by,registered_at=EXCLUDED.registered_at,limit_usd_cents=NULL,limit_set_at=NULL,period_month=NULL,usage_snapshot_micro=NULL,limit_micro=NULL",
