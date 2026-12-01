@@ -1035,7 +1035,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(NEW)).toEqual({ limit: 5, limit_reset: null });
   });
 
-  it("round 5 review: a 404 from a management key that knows neither key (another account) fails the replacement, the old key is not taken as stopped", async () => {
+  it("round 5 review: a 404 from a management key that knows neither key (another account) fails the replacement (the admin command then rolls it back)", async () => {
     await assign();
     await register();
     await sync();
