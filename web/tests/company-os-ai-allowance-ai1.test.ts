@@ -1069,6 +1069,40 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(HASH)).toEqual(before);
   });
 
+  it("Codex P2 (round 7): what a box spends on the 1st before the month's first sync counts against the new month, not the old one", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000); // USD 40 in December
+    spend(30); // December: the allowance, the top-up whole
+    // 1 January, 00:10 UTC: USD 10 used before the sync at 00:17
+    vi.setSystemTime(new Date("2027-01-01T00:17:00.000Z"));
+    spend(10);
+    monthly.set(HASH, 10);
+    expect(await sync()).toMatchObject({ month: "2027-01", balanceUsdCents: 4000 });
+    expect(remote.get(HASH)).toEqual({ limit: 30 + 30 + 40, limit_reset: null });
+    // USD 20 more in January (USD 30 in all, January's allowance): the USD 40 carry into February whole
+    spend(20);
+    monthly.set(HASH, 0);
+    vi.setSystemTime(new Date("2027-02-01T00:17:00.000Z"));
+    expect(await sync()).toMatchObject({ month: "2027-02", balanceUsdCents: 4000 });
+  });
+
+  it("round 7: a contract that ended counts what was used on the 1st before the rest lapses (no new month to carry it)", async () => {
+    await assign(appliance.instanceId, { endsOn: "2026-12-31" });
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(30);
+    vi.setSystemTime(new Date("2027-01-01T00:17:00.000Z"));
+    spend(10); // from the old limit: USD 10 of the top-up
+    monthly.set(HASH, 10);
+    await sync();
+    expect(await lapses()).toEqual([[30_000_000, "2027-01"]]);
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

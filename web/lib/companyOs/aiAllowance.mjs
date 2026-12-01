@@ -397,7 +397,14 @@ async function ledgerState(db, key, input) {
       allowanceMicro += parts.allowanceMicro;
       topUpMicro += parts.topUpMicro;
     }
-    const spent = Math.max(0, remote.usageMicro - snapshot);
+    // Codex P2 (round 7): what the key used since the 1st (OpenRouter's monthly count) belongs to the new
+    // month, never to the period that ended: that one is settled at where the key stood on the 1st, and the
+    // new period starts there. Without a monthly count, or with no plan in the new month (the key spent
+    // on the old limit; nothing carries on), at the usage now
+    const monthStart = !now.plan || remote.usageMonthlyMicro === null || remote.usageMonthlyMicro === undefined
+      ? remote.usageMicro
+      : Math.max(snapshot, remote.usageMicro - Math.min(remote.usageMicro, remote.usageMonthlyMicro));
+    const spent = Math.max(0, monthStart - snapshot);
     const fromTopUps = Math.max(0, spent - allowanceMicro);
     // an overshoot (OpenRouter's last request past the limit) never makes the balance negative
     balance = Math.max(0, balance + topUpMicro - fromTopUps);
@@ -406,7 +413,7 @@ async function ledgerState(db, key, input) {
       balance = 0;
     }
     period = current;
-    snapshot = remote.usageMicro;
+    snapshot = monthStart;
     rolled = true;
   }
   const target = Math.max(0, now.plan ? snapshot + now.allowanceMicro + balance + now.topUpMicro + (input.extraMicro ?? 0) : snapshot);
