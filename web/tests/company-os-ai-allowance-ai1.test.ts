@@ -1018,6 +1018,23 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
   });
 
+  it("round 5 review: a key already deleted at OpenRouter (a leaked one) is replaced all the same; a marked box's old key is left alone", async () => {
+    await assign();
+    await register();
+    await sync();
+    remote.delete(HASH); // Old School deleted the leaked key at OpenRouter
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect((await holder.pool.query("SELECT stopped_at FROM company_os_retired_ai_keys WHERE key_hash=$1", [HASH])).rows[0].stopped_at).not.toBeNull();
+    // a marked box (Old School's own): its old key keeps its limit, also with the management key at hand
+    await markBox(holder.pool, { tenantId, instanceId: appliance.instanceId, as: "old-school", administrator: ADMIN });
+    const THIRD = "box1thirdkey0123456789ab";
+    remote.set(THIRD, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: THIRD, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect(remote.get(NEW)).toEqual({ limit: 5, limit_reset: null });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

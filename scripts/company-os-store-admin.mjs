@@ -65,7 +65,8 @@
 //   AI1 AI allowance: a client box's OpenRouter key has a limit in USD (its workflows' allowances plus the month's
 //   top-ups), which the store sets. Only the key's hash is ever registered, never the key.
 //   register-ai-key   --tenant <uuid> --instance <uuid> --hash <the key's hash from OpenRouter> --by <admin> [--label "box 3"]
-//                     registering a new key for a box takes the old one off: the day's sync sets the old key to 0;
+//                     registering a new key for a box takes the old one off: with the OpenRouter management key it is
+//                     set to 0 at once, otherwise by the day's sync;
 //                     for a box on the AI ledger the new key goes on with what the box has left this month, which
 //                     needs the OpenRouter management key typed at a hidden prompt
 //   unregister-ai-key --tenant <uuid> --instance <uuid> --by <admin>
