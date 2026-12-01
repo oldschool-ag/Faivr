@@ -924,6 +924,30 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect((await holder.pool.query("SELECT key_hash FROM company_os_box_ai_keys WHERE instance_id=$1", [reEnrolled])).rows[0].key_hash).toBe("box2ownkey0123456789abcd");
   });
 
+  it("Codex P2 (round 5): a box whose ledger key was stopped this month (its rest lapsed) takes no key until next month", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(50); // USD 30 allowance, USD 20 of the USD 40 top-up: USD 20 left
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
+    expect(await lapses()).toEqual([[20_000_000, "2026-12"]]);
+    // neither the same key nor another one gets December again (its USD 20 lapsed, its allowance was used)
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
+    const NEW = "box1laterkey0123456789ab";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
+    expect((await holder.pool.query("SELECT 1 FROM company_os_box_ai_keys")).rowCount).toBe(0);
+    // from January the box can have a key again: January's allowance, nothing of December
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    await ledger();
+    expect(await sync()).toMatchObject({ month: "2027-01", balanceUsdCents: 0 });
+    expect(remote.get(NEW)).toEqual({ limit: 30, limit_reset: null });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

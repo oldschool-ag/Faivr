@@ -117,6 +117,11 @@ export async function registerAiKey(db, input) {
   // new one as its replacement (the box's month goes on)
   const ownWaiting = await db.query("SELECT ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE tenant_id=$1 AND instance_id=$2 AND key_hash<>$3 AND stopped_at IS NULL", [tenantId, instanceId, hash]);
   if (ownWaiting.rows.some(ledgerRow)) throw new OrderError("ai_key_waiting_for_this_box", 409);
+  // Codex P2 (round 5): a box whose ledger key the day's job stopped in this month has its month closed:
+  // its allowance was used and what was left lapsed with a record. A key registered now would start the
+  // month afresh and make the lapsed rest spendable again, so the box takes a key from the next month on
+  const stopped = await db.query("SELECT ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE tenant_id=$1 AND instance_id=$2 AND stopped_at IS NOT NULL", [tenantId, instanceId]);
+  if (stopped.rows.some((row) => ledgerRow(row) && monthLabelOf(row.period_month) === currentMonth(now))) throw new OrderError("ai_key_month_closed", 409);
   let replaced = null;
   if (previous.rowCount && previous.rows[0].key_hash !== hash) {
     const old = previous.rows[0];
