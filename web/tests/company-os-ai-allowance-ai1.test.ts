@@ -8,7 +8,7 @@ vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 
 import { addPackageToBundle, issueEnrolmentCode, upsertBundle } from "@/lib/companyOs/privateStore";
 import { addInvoiceLine, assignPlan, definePlan, endPlan, invoiceLines, markBox, planList, setBundleKind, setPlanFunction, setVatRate } from "@/lib/companyOs/boxPlans.mjs";
-import { aiKeys, registerAiKey, syncAiLimit, topUpByBox, unregisterAiKey } from "@/lib/companyOs/aiAllowance.mjs";
+import { aiKeys, monthLabelOf, registerAiKey, syncAiLimit, topUpByBox, unregisterAiKey } from "@/lib/companyOs/aiAllowance.mjs";
 import { openRouterKeys } from "@/lib/companyOs/openrouterKeys.mjs";
 import { grantSubscriptionByOrder } from "@/lib/companyOs/subscriptionOrders.mjs";
 import { enrol, storeAiTopUp, storePlan } from "@/app/api/company-os/v1/storeHandlers";
@@ -38,6 +38,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
   let tenantId: string;
   let remote: Map<string, Remote>;
   let usage: Map<string, number>;
+  let monthly: Map<string, number>;
   let calls: Array<{ method: string; url: string; body: unknown; authorization: string | null }>;
   let openRouterDown: false | "500" | "unreachable" | "patch";
 
@@ -47,6 +48,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     holder.pool = createStoreDb().pool;
     remote = new Map();
     usage = new Map();
+    monthly = new Map();
     calls = [];
     openRouterDown = false;
     vi.stubEnv("OPENROUTER_MANAGEMENT_KEY", MANAGEMENT_KEY);
@@ -65,7 +67,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
       const key = remote.get(match[1]);
       if (!key) return new Response("{}", { status: 404 });
       if (method === "PATCH") Object.assign(key, body);
-      return Response.json({ data: { ...key, usage: usage.get(match[1]) ?? 0, usage_monthly: 1.5, disabled: false } });
+      return Response.json({ data: { ...key, usage: usage.get(match[1]) ?? 0, usage_monthly: monthly.get(match[1]) ?? 0, disabled: false } });
     }));
     for (const [id, name] of [["customers", "Customers"], ["product-management", "Product management"]]) {
       await upsertBundle({ id, name, description: `${name} workflow.`, stripePriceId: null, polarProductId: null, monthlyPriceCents: 17900 });
@@ -158,7 +160,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await ledger();
     await sync();
     const key = "ai-top-up-retry-1";
-    openRouterDown = "500";
+    openRouterDown = "patch";
     const refused = await topUp(2000, key);
     expect(refused.status).toBe(502);
     expect(refused.body).toEqual({ error: "openrouter_answered_500" });
@@ -677,6 +679,104 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(await sync()).toEqual({ state: "marked" });
     expect(calls).toEqual([]);
     expect((await plan()).aiAllowance).toMatchObject({ ledger: false, topUp: null });
+  });
+
+  it("ledger review 1: a new key for a box starts its own snapshot (never the old key's usage as extra limit) and keeps the box's balance", async () => {
+    await assign();
+    await register();
+    // the key had used USD 400 in earlier months before the box switched to the ledger
+    usage.set(HASH, 400);
+    await ledger();
+    await sync();
+    expect(remote.get(HASH)).toEqual({ limit: 430, limit_reset: null });
+    await topUp(5000);
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ balanceUsdCents: 4000 });
+    const NEW = "box1newhash0123456789ab";
+    await register(NEW);
+    expect(await sync()).toMatchObject({ state: "set", balanceUsdCents: 4000 });
+    expect(remote.get(NEW)).toEqual({ limit: 0 + 30 + 40, limit_reset: null });
+  });
+
+  it("ledger review 2: the first ledger sync in the middle of a month counts what the key already used this month", async () => {
+    await assign();
+    await register();
+    usage.set(HASH, 100);
+    monthly.set(HASH, 30);
+    await sync();
+    await ledger();
+    expect(await sync()).toMatchObject({ state: "set", limitUsdCents: 10_000 });
+    expect(remote.get(HASH)).toEqual({ limit: 70 + 30, limit_reset: null });
+  });
+
+  it("ledger review 3: the period's month reads the same on a machine in Zurich as on Vercel", () => {
+    const zone = process.env.TZ;
+    process.env.TZ = "Europe/Zurich";
+    try {
+      expect(monthLabelOf(new Date(2026, 11, 1))).toBe("2026-12");
+      expect(monthLabelOf("2026-12-01")).toBe("2026-12");
+    } finally {
+      process.env.TZ = zone;
+    }
+  });
+
+  it("ledger review 4: a month with no sync still gives its allowance and its top-ups", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await addInvoiceLine(holder.pool, { tenantId, instanceId: appliance.instanceId, month: "2027-01", kind: "ai-top-up", amountChf: "50", administrator: ADMIN });
+    spend(10);
+    vi.setSystemTime(new Date("2027-02-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ month: "2027-02", balanceUsdCents: 4000 });
+    expect(remote.get(HASH)).toEqual({ limit: 10 + 30 + 40, limit_reset: null });
+  });
+
+  it("ledger review 6: an unregistered key's balance moves with it to the box's new id, or lapses with a record when the key is stopped", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ balanceUsdCents: 4000 });
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN });
+    // the box was given back: the day's job stops the key and records the lapse
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
+    expect(await lapses()).toEqual([[40_000_000, "2027-01"]]);
+  });
+
+  it("ledger review 6b: a re-enrolled box takes its key and its balance along", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    await sync();
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN });
+    const reEnrolled = randomUUID();
+    await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k2','pem','box 1 again',now())", [tenantId, reEnrolled]);
+    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN });
+    const row = (await holder.pool.query("SELECT balance_micro,ledger_since FROM company_os_box_ai_keys WHERE instance_id=$1", [reEnrolled])).rows[0];
+    expect([Number(row.balance_micro), Boolean(row.ledger_since)]).toEqual([40_000_000, true]);
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 0 });
+    expect(await lapses()).toEqual([]);
+  });
+
+  it("ledger review 7: a top-up that fails after OpenRouter took it puts back a key that was still monthly as monthly", async () => {
+    await assign();
+    await register();
+    usage.set(HASH, 100);
+    await sync();
+    expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: "monthly" });
+    await ledger();
+    const client = { query: async (sql: string, values?: unknown[]) => {
+      if (/INSERT INTO company_os_invoice_items/.test(sql)) throw new Error("the database refused the line");
+      return holder.pool.query(sql, values);
+    } };
+    await expect(topUpByBox(client, { tenantId, instanceId: appliance.instanceId, amountChfCents: 5000, requestedBy: "Anna", openrouter: openRouterKeys() })).rejects.toThrow("the database refused the line");
+    expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: "monthly" });
   });
 
   it("the migration is additive and safe, holds no amounts, and the code names no price", () => {

@@ -64,6 +64,7 @@ export function openRouterKeys(options = {}) {
       // below the cent); ``usage`` never resets, ``usage_monthly`` does on the 1st
       limitMicro: typeof data?.limit === "number" ? Math.round(data.limit * 1e6) : null,
       usageMicro: typeof data?.usage === "number" ? Math.round(data.usage * 1e6) : null,
+      usageMonthlyMicro: typeof data?.usage_monthly === "number" ? Math.round(data.usage_monthly * 1e6) : null,
       limitReset: typeof data?.limit_reset === "string" ? data.limit_reset : null,
       usageMonthlyUsdCents: typeof data?.usage_monthly === "number" ? Math.round(data.usage_monthly * 100) : null,
       disabled: data?.disabled === true,

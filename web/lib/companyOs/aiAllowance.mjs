@@ -6,7 +6,7 @@
 //   first and does not carry over; at the contract's end the rest lapses to Old School (recorded, no refund).
 //   A box on the ledger has a key with no reset at OpenRouter (see ledgerState); a box that cannot show its
 //   balance yet keeps the monthly key below and is offered no top-up.
-// - The hard stop is OpenRouter's limit on the box's own key (monthly reset at OpenRouter). The store keeps
+// - The hard stop is OpenRouter's limit on the box's own key (no reset on the ledger; else monthly). The store keeps
 //   only the key's hash (registered by an administrator) and sets the limit to the allowance: when a box
 //   tops up, and once a day for every registered box (the day's sync also repairs a limit that a failed
 //   commit, or a hand at OpenRouter, left different).
@@ -103,20 +103,24 @@ export async function registerAiKey(db, input) {
   if (taken.rowCount && (String(taken.rows[0].tenant_id) !== tenantId || String(taken.rows[0].instance_id) !== instanceId)) throw new OrderError("ai_key_registered_for_another_box", 409);
   const now = input.now ?? new Date();
   const previous = await db.query("SELECT key_hash FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
-  if (previous.rowCount && previous.rows[0].key_hash !== hash) await retire(db, previous.rows[0].key_hash, tenantId, instanceId, admin, now);
-  // the same key registered again (a re-enrolled box taking it along) is no longer one to stop
+  // a new key for the box: the old key is stopped; the box's balance stays on the box (ledger review 1)
+  if (previous.rowCount && previous.rows[0].key_hash !== hash) await retire(db, previous.rows[0].key_hash, tenantId, instanceId, admin, now, { balance: 0, ledgerSince: null });
+  // the same key registered again (a re-enrolled box taking it along) is no longer one to stop, and brings
+  // its box's balance and ledger with it (ledger review 6)
+  const carried = (await db.query("SELECT balance_micro,ledger_since FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash])).rows[0];
   await db.query("DELETE FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash]);
+  // a key registered (again) starts its own period: the snapshot is taken from it at the next sync
   await db.query(
-    "INSERT INTO company_os_box_ai_keys(tenant_id,instance_id,key_hash,label,registered_by,registered_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(tenant_id,instance_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,label=EXCLUDED.label,registered_by=EXCLUDED.registered_by,registered_at=EXCLUDED.registered_at,limit_usd_cents=NULL,limit_set_at=NULL",
-    [tenantId, instanceId, hash, label, admin, now],
+    "INSERT INTO company_os_box_ai_keys(tenant_id,instance_id,key_hash,label,registered_by,registered_at,balance_micro,ledger_since) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(tenant_id,instance_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,label=EXCLUDED.label,registered_by=EXCLUDED.registered_by,registered_at=EXCLUDED.registered_at,limit_usd_cents=NULL,limit_set_at=NULL,period_month=NULL,usage_snapshot_micro=NULL,limit_micro=NULL",
+    [tenantId, instanceId, hash, label, admin, now, Number(carried?.balance_micro ?? 0), carried?.ledger_since ?? null],
   );
   await aiAudit(db, tenantId, instanceId, "ai_key_registered", admin, { label }, now);
   return { tenantId, instanceId, label };
 }
 
-async function retire(db, hash, tenantId, instanceId, admin, now) {
-  await db.query("INSERT INTO company_os_retired_ai_keys(key_hash,tenant_id,instance_id,retired_by,retired_at,stopped_at) VALUES($1,$2,$3,$4,$5,NULL) ON CONFLICT(key_hash) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,instance_id=EXCLUDED.instance_id,retired_by=EXCLUDED.retired_by,retired_at=EXCLUDED.retired_at,stopped_at=NULL",
-    [hash, tenantId, instanceId, admin, now]);
+async function retire(db, hash, tenantId, instanceId, admin, now, carry) {
+  await db.query("INSERT INTO company_os_retired_ai_keys(key_hash,tenant_id,instance_id,retired_by,retired_at,stopped_at,balance_micro,ledger_since) VALUES($1,$2,$3,$4,$5,NULL,$6,$7) ON CONFLICT(key_hash) DO UPDATE SET tenant_id=EXCLUDED.tenant_id,instance_id=EXCLUDED.instance_id,retired_by=EXCLUDED.retired_by,retired_at=EXCLUDED.retired_at,stopped_at=NULL,balance_micro=EXCLUDED.balance_micro,ledger_since=EXCLUDED.ledger_since",
+    [hash, tenantId, instanceId, admin, now, carry.balance, carry.ledgerSince]);
 }
 
 /**
@@ -132,9 +136,11 @@ export async function unregisterAiKey(db, input) {
   const now = input.now ?? new Date();
   // the same lock as a registration of this box, so the two never cross
   await db.query("SELECT 1 FROM company_os_instance_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
-  const key = await db.query("SELECT key_hash FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
+  const key = await db.query("SELECT key_hash,balance_micro,ledger_since FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
   if (!key.rowCount) throw new OrderError("ai_key_not_registered", 404);
-  await retire(db, key.rows[0].key_hash, tenantId, instanceId, admin, now);
+  // the box's balance goes with the key (ledger review 6): back onto the box if the key is registered again,
+  // a lapse with a record if the day's job stops it
+  await retire(db, key.rows[0].key_hash, tenantId, instanceId, admin, now, { balance: Number(key.rows[0].balance_micro ?? 0), ledgerSince: key.rows[0].ledger_since ?? null });
   await db.query("DELETE FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
   await aiAudit(db, tenantId, instanceId, "ai_key_unregistered", admin, {}, now);
   return { tenantId, instanceId, unregistered: true };
@@ -170,10 +176,27 @@ async function monthParts(db, tenantId, instanceId, monthLabel) {
   return { plan, allowanceMicro: (allCents - topUpCents) * MICRO_PER_CENT, topUpMicro: topUpCents * MICRO_PER_CENT };
 }
 
-/** @param {string | Date | null} value */
-function monthLabelOf(value) {
+/**
+ * A period's month as "YYYY-MM". The Postgres driver reads a DATE as local midnight, so a Date is read in
+ * local time (ledger review 3: on a machine in Zurich, toISOString() gives the month before).
+ * @param {string | Date | null} value
+ */
+export function monthLabelOf(value) {
   if (!value) return null;
-  return (value instanceof Date ? value.toISOString() : String(value)).slice(0, 7);
+  if (value instanceof Date) return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}`;
+  return String(value).slice(0, 7);
+}
+
+/** The months from `from` up to, not including, `until` ("YYYY-MM"). */
+function monthsBetween(from, until) {
+  const months = [];
+  let [year, month] = from.split("-").map(Number);
+  while (`${year}-${String(month).padStart(2, "0")}` < until && months.length < 120) {
+    months.push(`${year}-${String(month).padStart(2, "0")}`);
+    month += 1;
+    if (month > 12) { month = 1; year += 1; }
+  }
+  return months;
 }
 
 /**
@@ -187,7 +210,7 @@ function monthLabelOf(value) {
  * top-ups (+ a top-up being bought). Nothing is written here: the caller sets the limit first, then writes.
  * @param {Db} db
  * @param {{ key_hash: string; period_month: string | Date | null; usage_snapshot_micro: unknown; balance_micro: unknown }} key
- * @param {{ tenantId: string; instanceId: string; now: Date; extraMicro?: number; openrouter: { get: (hash: string) => Promise<{ limitMicro: number | null; usageMicro: number | null; limitReset: string | null }> } }} input
+ * @param {{ tenantId: string; instanceId: string; now: Date; extraMicro?: number; openrouter: { get: (hash: string) => Promise<{ limitMicro: number | null; usageMicro: number | null; usageMonthlyMicro?: number | null; limitReset: string | null }> } }} input
  */
 async function ledgerState(db, key, input) {
   const current = currentMonth(input.now);
@@ -200,17 +223,27 @@ async function ledgerState(db, key, input) {
   let rolled = false;
   const now = await monthParts(db, input.tenantId, input.instanceId, current);
   if (period === null || snapshot === null) {
-    // the first ledger sync of this key: its period starts now
+    // The first ledger sync of this key (the box switched, or a new key replaced the old one): its period
+    // is this month, starting where the key stood on the 1st, so what it already used this month counts
+    // against this month's allowance (ledger review 2: no second allowance for a switch mid-month). The
+    // box's balance stays (ledger review 1: a new key keeps the box's top-ups, never the old key's usage).
     period = current;
-    snapshot = remote.usageMicro;
-    balance = 0;
+    snapshot = Math.max(0, remote.usageMicro - Math.min(remote.usageMicro, remote.usageMonthlyMicro ?? 0));
     rolled = true;
   } else if (period !== current) {
-    const ended = await monthParts(db, input.tenantId, input.instanceId, period);
+    // every month since the period started counts, also one the sync missed (ledger review 4): its
+    // allowance and its top-ups; the spend since the snapshot is paid from the allowances first
+    let allowanceMicro = 0;
+    let topUpMicro = 0;
+    for (const month of monthsBetween(period, current)) {
+      const parts = await monthParts(db, input.tenantId, input.instanceId, month);
+      allowanceMicro += parts.allowanceMicro;
+      topUpMicro += parts.topUpMicro;
+    }
     const spent = Math.max(0, remote.usageMicro - snapshot);
-    const fromTopUps = Math.max(0, spent - ended.allowanceMicro);
+    const fromTopUps = Math.max(0, spent - allowanceMicro);
     // an overshoot (OpenRouter's last request past the limit) never makes the balance negative
-    balance = Math.max(0, balance + ended.topUpMicro - fromTopUps);
+    balance = Math.max(0, balance + topUpMicro - fromTopUps);
     if (!now.plan) {
       lapseMicro = balance;
       balance = 0;
@@ -335,7 +368,7 @@ export async function syncAllAiLimits(pool, input) {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const still = await client.query("SELECT tenant_id,instance_id FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
+      const still = await client.query("SELECT tenant_id,instance_id,balance_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
       if (!still.rowCount) {
         await client.query("COMMIT");
         continue;
@@ -350,6 +383,12 @@ export async function syncAllAiLimits(pool, input) {
       await input.openrouter.setMonthlyLimit(hash, 0);
       const now = input.now ?? new Date();
       await client.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [hash, now]);
+      // the box's unused top-up balance lapses to Old School with the key (recorded, never refunded)
+      const lapsed = Number(still.rows[0].balance_micro ?? 0);
+      if (lapsed > 0) {
+        await client.query("INSERT INTO company_os_ai_top_up_lapses(id,tenant_id,instance_id,amount_micro,period_month,lapsed_at) VALUES($1,$2,$3,$4,$5,$6)",
+          [randomUUID(), String(still.rows[0].tenant_id), String(still.rows[0].instance_id), lapsed, `${currentMonth(now)}-01`, now.toISOString()]);
+      }
       await aiAudit(client, String(still.rows[0].tenant_id), String(still.rows[0].instance_id), "ai_key_stopped", input.actor ?? "store (daily sync)", {}, now);
       await client.query("COMMIT");
       counts.retired += 1;
@@ -392,7 +431,7 @@ export async function topUpOffer(db, input) {
  * A top-up a box's administrator bought inside the box. Run it in a transaction: the invoice line, the
  * record and the key's new limit stand together, or none of them.
  * @param {Db} db
- * @param {{ tenantId: string; instanceId: string; amountChfCents: unknown; requestedBy: unknown; now?: Date; openrouter: { get: (hash: string) => Promise<{ limitMicro: number | null; usageMicro: number | null; limitReset: string | null }>; setLedgerLimit: (hash: string, micro: number) => Promise<unknown> } }} input
+ * @param {{ tenantId: string; instanceId: string; amountChfCents: unknown; requestedBy: unknown; now?: Date; openrouter: { get: (hash: string) => Promise<{ limitMicro: number | null; usageMicro: number | null; limitReset: string | null }>; setLedgerLimit: (hash: string, micro: number) => Promise<unknown>; setMonthlyLimit: (hash: string, usdCents: number) => Promise<unknown> } }} input
  */
 export async function topUpByBox(db, input) {
   const now = input.now ?? new Date();
@@ -419,7 +458,14 @@ export async function topUpByBox(db, input) {
     await input.openrouter.setLedgerLimit(key.rows[0].key_hash, state.target);
     return await recordTopUp(db, { ...input, now, requestedBy, amount, offer, choice, state });
   } catch (error) {
-    if (state.remote.limitMicro !== null) await input.openrouter.setLedgerLimit(key.rows[0].key_hash, state.remote.limitMicro).catch(() => {});
+    // the key's previous limit, with its previous reset (ledger review 7: a key still on the monthly reset
+    // must not come back as a lifetime limit, which would stop the box)
+    if (state.remote.limitMicro !== null) {
+      const back = state.remote.limitReset === "monthly"
+        ? input.openrouter.setMonthlyLimit(key.rows[0].key_hash, Math.round(state.remote.limitMicro / MICRO_PER_CENT))
+        : input.openrouter.setLedgerLimit(key.rows[0].key_hash, state.remote.limitMicro);
+      await Promise.resolve(back).catch(() => {});
+    }
     throw error;
   }
 }

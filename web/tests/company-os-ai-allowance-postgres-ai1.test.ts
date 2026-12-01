@@ -39,6 +39,7 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
   let remoteLimitMicro: number | null = null;
   const openrouter = (refuse = false) => ({
     get: async () => ({ limitMicro: remoteLimitMicro, usageMicro: 0, limitReset: null }),
+    setMonthlyLimit: async () => undefined,
     setLedgerLimit: async (_hash: string, micro: number) => {
       await new Promise((resolve) => setTimeout(resolve, 150));
       if (refuse) throw Object.assign(new Error("openrouter_answered_500"), { code: "openrouter_answered_500" });

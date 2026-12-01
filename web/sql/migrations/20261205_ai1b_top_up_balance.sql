@@ -24,3 +24,8 @@ CREATE TABLE IF NOT EXISTS company_os_ai_top_up_lapses (
   lapsed_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS company_os_ai_top_up_lapses_box_idx ON company_os_ai_top_up_lapses(tenant_id, instance_id, lapsed_at);
+
+-- A key taken off a box (unregister-ai-key) keeps the box's top-up balance: it moves along when the key is
+-- registered again (a re-enrolled box), and lapses with a record when the day's job stops the key.
+ALTER TABLE company_os_retired_ai_keys ADD COLUMN IF NOT EXISTS balance_micro bigint NOT NULL DEFAULT 0 CHECK (balance_micro >= 0);
+ALTER TABLE company_os_retired_ai_keys ADD COLUMN IF NOT EXISTS ledger_since timestamptz;

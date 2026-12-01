@@ -62,7 +62,7 @@
 //                     per box what to invoice for the month (plan, workflows, add-ons, one-time lines, net, VAT, total), as CSV
 //   plans             the plans, their workflows, price steps, paying customers so far and what the next one pays
 //
-//   AI1 AI allowance: a client box's OpenRouter key has a monthly limit in USD (its workflows' allowances plus the month's
+//   AI1 AI allowance: a client box's OpenRouter key has a limit in USD (its workflows' allowances plus the month's
 //   top-ups), which the store sets. Only the key's hash is ever registered, never the key.
 //   register-ai-key   --tenant <uuid> --instance <uuid> --hash <the key's hash from OpenRouter> --by <admin> [--label "box 3"]
 //                     registering a new key for a box takes the old one off: the day's sync sets the old key to 0
