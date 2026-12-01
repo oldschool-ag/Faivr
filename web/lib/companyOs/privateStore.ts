@@ -452,15 +452,17 @@ export async function topUpForAppliance(input: { tenantId: string; instanceId: s
   const client = await getPgPool().connect();
   try {
     await client.query("BEGIN");
-    const result = await topUpByBox(client, { ...input, openrouter: openRouterKeys() });
     // Codex P1: the request's answer is stored with the purchase, in the same transaction, so a retry
-    // of a committed top-up is answered from it and never buys again (idempotent() finds it completed)
-    if (request) await client.query(
-      "UPDATE company_os_idempotency SET status='completed',response_body=$4,completed_at=now() WHERE tenant_id=$1 AND idempotency_key=$2 AND operation=$3 AND status='processing'",
-      [input.tenantId, request.idempotencyKey, request.operation, JSON.stringify(result)],
-    );
-    await client.query("COMMIT");
-    return result;
+    // of a committed top-up is answered from it and never buys again (idempotent() finds it completed).
+    // Codex P2 (round 9): that answer and the COMMIT run inside topUpByBox's guard, so a purchase that
+    // rolls back after OpenRouter took the new limit puts the key's previous limit back
+    return await topUpByBox(client, { ...input, openrouter: openRouterKeys(), finish: async (result: unknown) => {
+      if (request) await client.query(
+        "UPDATE company_os_idempotency SET status='completed',response_body=$4,completed_at=now() WHERE tenant_id=$1 AND idempotency_key=$2 AND operation=$3 AND status='processing'",
+        [input.tenantId, request.idempotencyKey, request.operation, JSON.stringify(result)],
+      );
+      await client.query("COMMIT");
+    } });
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;

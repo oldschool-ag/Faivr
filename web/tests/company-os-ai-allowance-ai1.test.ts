@@ -1485,6 +1485,29 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ set: 0, unchanged: 0, retired: 2, failed: 0 });
   });
 
+  it("Codex P2 (round 9): when the purchase's own answer cannot be stored (the purchase rolls back), the key's previous limit is put back", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    const before = { ...remote.get(HASH)! };
+    const original = holder.pool.query.bind(holder.pool);
+    let failed = false;
+    const spy = vi.spyOn(holder.pool, "query").mockImplementation(((sql: unknown, values?: unknown) => {
+      // the answer stored with the purchase, in its own transaction (status='processing')
+      if (!failed && typeof sql === "string" && sql.startsWith("UPDATE company_os_idempotency SET status='completed'") && sql.includes("status='processing'")) {
+        failed = true;
+        return Promise.reject(new Error("connection lost"));
+      }
+      return original(sql as string, values as unknown[]);
+    }) as typeof holder.pool.query);
+    const answer = await topUp(2000, "ai-top-up-r9");
+    spy.mockRestore();
+    expect(failed).toBe(true);
+    expect(answer.status).not.toBe(201);
+    expect(remote.get(HASH)).toEqual(before);
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

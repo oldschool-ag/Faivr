@@ -661,7 +661,7 @@ export async function topUpOffer(db, input) {
  * A top-up a box's administrator bought inside the box. Run it in a transaction: the invoice line, the
  * record and the key's new limit stand together, or none of them.
  * @param {Db} db
- * @param {{ tenantId: string; instanceId: string; amountChfCents: unknown; requestedBy: unknown; now?: Date; openrouter: { get: (hash: string) => Promise<{ limitMicro: number | null; usageMicro: number | null; limitReset: string | null }>; setLedgerLimit: (hash: string, micro: number) => Promise<unknown>; setMonthlyLimit: (hash: string, usdCents: number) => Promise<unknown> } }} input
+ * @param {{ tenantId: string; instanceId: string; amountChfCents: unknown; requestedBy: unknown; now?: Date; finish?: (result: any) => Promise<void>; openrouter: { get: (hash: string) => Promise<{ limitMicro: number | null; usageMicro: number | null; limitReset: string | null }>; setLedgerLimit: (hash: string, micro: number) => Promise<unknown>; setMonthlyLimit: (hash: string, usdCents: number) => Promise<unknown> } }} input
  */
 export async function topUpByBox(db, input) {
   const now = input.now ?? new Date();
@@ -686,7 +686,11 @@ export async function topUpByBox(db, input) {
   try {
     // inside the guard: a timeout after OpenRouter took the limit is put back too
     await input.openrouter.setLedgerLimit(key.rows[0].key_hash, state.target);
-    return await recordTopUp(db, { ...input, now, requestedBy, amount, offer, choice, state });
+    const result = await recordTopUp(db, { ...input, now, requestedBy, amount, offer, choice, state });
+    // Codex P2 (round 9): the caller's last steps (the request's stored answer, the COMMIT) run inside this
+    // guard too, so a purchase that rolls back after OpenRouter took the limit puts the previous limit back
+    if (input.finish) await input.finish(result);
+    return result;
   } catch (error) {
     // the key's previous limit, with its previous reset (ledger review 7: a key still on the monthly reset
     // must not come back as a lifetime limit, which would stop the box)
