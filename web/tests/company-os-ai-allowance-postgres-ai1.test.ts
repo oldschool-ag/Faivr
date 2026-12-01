@@ -232,4 +232,31 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
     const row = (await admin.query("SELECT balance_micro FROM company_os_box_ai_keys WHERE instance_id=$1", [box6])).rows[0];
     expect(Number(row.balance_micro)).toBe(0);
   });
+
+  it("round 5 review: the same box registering its key while the day's job stops it finds its month closed", async () => {
+    const box7 = randomUUID();
+    await admin.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem','box 7',now())", [tenantId, box7]);
+    const hash = "box7hash0123456789abcdef";
+    const now = new Date();
+    const month = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+    await admin.query("INSERT INTO company_os_retired_ai_keys(key_hash,tenant_id,instance_id,retired_by,balance_micro,ledger_since,period_month,usage_snapshot_micro) VALUES($1,$2,$3,'test',0,now(),$4,0)", [hash, tenantId, box7, `${month}-01`]);
+    const [worker, registrar] = [await connect(), await connect()];
+    let outcome;
+    try {
+      // the day's job holds the box's retired key, stops it and writes its line; the box registers it meanwhile
+      await worker.query("BEGIN");
+      await worker.query("SELECT 1 FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
+      await worker.query("UPDATE company_os_retired_ai_keys SET stopped_at=now() WHERE key_hash=$1", [hash]);
+      await worker.query("INSERT INTO company_os_ai_audit(id,tenant_id,instance_id,action,actor,detail) VALUES($1,$2,$3,'ai_key_stopped','test',$4)", [randomUUID(), tenantId, box7, JSON.stringify({ ledger: true, periodMonth: month })]);
+      const registering = inTransaction(registrar, () => registerAiKey(registrar, { tenantId, instanceId: box7, keyHash: hash, administrator: ADMIN, now })).then(() => "registered", (error) => error.code);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await worker.query("COMMIT");
+      outcome = await registering;
+    } finally {
+      await worker.end();
+      await registrar.end();
+    }
+    expect(outcome).toBe("ai_key_month_closed");
+    expect((await admin.query("SELECT 1 FROM company_os_box_ai_keys WHERE instance_id=$1", [box7])).rowCount).toBe(0);
+  });
 });

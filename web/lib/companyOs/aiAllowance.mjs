@@ -105,7 +105,9 @@ export async function registerAiKey(db, input) {
   const previous = await db.query("SELECT key_hash,ledger_since,period_month,usage_snapshot_micro,balance_micro FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
   // a ledger key waiting to be stopped that another box takes along is settled now, with a reading of it
   // (Codex P2, round 4); refused before anything is written
-  const waiting = (await db.query("SELECT tenant_id,instance_id,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash])).rows[0];
+  // (round 5 review) under the row lock: a stop under way by the day's job is waited for, so the checks
+  // below see what it wrote
+  const waiting = (await db.query("SELECT tenant_id,instance_id,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash])).rows[0];
   const otherBoxLedger = (row) => Boolean(row && ledgerRow(row) && (String(row.tenant_id) !== tenantId || String(row.instance_id) !== instanceId));
   if (otherBoxLedger(waiting) && (!input.openrouter || input.openrouter.configured === false)) throw new OrderError("ai_key_settle_needs_management_key", 409);
   // round 4 review: a ledger key waiting to be stopped carries a month that only a box without a key can
@@ -115,13 +117,19 @@ export async function registerAiKey(db, input) {
   // round 4 review: a box whose own ledger key waits to be stopped takes no other key: the new key would
   // start a fresh month while the waiting one's top-ups lapse. Register the waiting key again, then the
   // new one as its replacement (the box's month goes on)
-  const ownWaiting = await db.query("SELECT ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE tenant_id=$1 AND instance_id=$2 AND key_hash<>$3 AND stopped_at IS NULL", [tenantId, instanceId, hash]);
+  const ownWaiting = await db.query("SELECT ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE tenant_id=$1 AND instance_id=$2 AND key_hash<>$3 AND stopped_at IS NULL FOR UPDATE", [tenantId, instanceId, hash]);
   if (ownWaiting.rows.some(ledgerRow)) throw new OrderError("ai_key_waiting_for_this_box", 409);
   // Codex P2 (round 5): a box whose ledger key the day's job stopped in this month has its month closed:
   // its allowance was used and what was left lapsed with a record. A key registered now would start the
-  // month afresh and make the lapsed rest spendable again, so the box takes a key from the next month on
-  const stopped = await db.query("SELECT ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE tenant_id=$1 AND instance_id=$2 AND stopped_at IS NOT NULL", [tenantId, instanceId]);
-  if (stopped.rows.some((row) => ledgerRow(row) && monthLabelOf(row.period_month) === currentMonth(now))) throw new OrderError("ai_key_month_closed", 409);
+  // month afresh and make the lapsed rest spendable again, so the box takes a key from the next month on.
+  // Read from the box's own audit lines (round 5 review): a retired key's row is rewritten when another box
+  // takes the key, an audit line never is
+  const stopped = await db.query("SELECT detail FROM company_os_ai_audit WHERE tenant_id=$1 AND instance_id=$2 AND action='ai_key_stopped'", [tenantId, instanceId]);
+  const closed = stopped.rows.some((row) => {
+    const detail = typeof row.detail === "string" ? JSON.parse(row.detail) : row.detail;
+    return Boolean(detail && detail.ledger && detail.periodMonth === currentMonth(now));
+  });
+  if (closed) throw new OrderError("ai_key_month_closed", 409);
   let replaced = null;
   if (previous.rowCount && previous.rows[0].key_hash !== hash) {
     const old = previous.rows[0];
@@ -487,7 +495,8 @@ export async function syncAllAiLimits(pool, input) {
         await client.query("INSERT INTO company_os_ai_top_up_lapses(id,tenant_id,instance_id,amount_micro,period_month,lapsed_at) VALUES($1,$2,$3,$4,$5,$6)",
           [randomUUID(), String(still.rows[0].tenant_id), String(still.rows[0].instance_id), lapsed, `${currentMonth(now)}-01`, now.toISOString()]);
       }
-      await aiAudit(client, String(still.rows[0].tenant_id), String(still.rows[0].instance_id), "ai_key_stopped", input.actor ?? "store (daily sync)", {}, now);
+      // a ledger key's line names the month it closes for its box (Codex P2, round 5)
+      await aiAudit(client, String(kept.tenant_id), String(kept.instance_id), "ai_key_stopped", input.actor ?? "store (daily sync)", ledgerRow(kept) ? { ledger: true, periodMonth: monthLabelOf(kept.period_month), lapsedMicro: lapsed } : {}, now);
       await client.query("COMMIT");
       counts.retired += 1;
     } catch {
