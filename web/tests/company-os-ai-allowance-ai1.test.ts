@@ -1103,6 +1103,38 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(await lapses()).toEqual([[30_000_000, "2027-01"]]);
   });
 
+  it("round 7 review: a missed month change also leaves what was used on the 1st to the new month", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(30); // December; no sync in January
+    vi.setSystemTime(new Date("2027-02-01T00:17:00.000Z"));
+    spend(10); // 1 February before the sync
+    monthly.set(HASH, 10);
+    expect(await sync()).toMatchObject({ month: "2027-02", balanceUsdCents: 4000 });
+    expect(remote.get(HASH)).toEqual({ limit: 30 + 30 + 40, limit_reset: null });
+  });
+
+  it("round 7 review: a key replaced on the 1st before the sync leaves what it used that day to the new month", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(30);
+    vi.setSystemTime(new Date("2027-01-01T00:17:00.000Z"));
+    spend(10);
+    monthly.set(HASH, 10);
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    // January: USD 30 allowance + USD 40 carried, USD 10 already used on the old key: USD 60 left on the new one
+    expect(await sync()).toMatchObject({ month: "2027-01", balanceUsdCents: 4000 });
+    expect(remote.get(NEW)).toEqual({ limit: 60, limit_reset: null });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();
