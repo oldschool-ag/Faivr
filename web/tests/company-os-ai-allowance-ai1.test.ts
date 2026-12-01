@@ -338,15 +338,16 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     for (const who of [line.created_by, audit.administrator, record.requested_by]) expect(who).toBe("in the box: Anna Muster (administrator)");
   });
 
-  it("review: a replaced key is stopped (limit 0) by the next sync, and the new one gets the allowance", async () => {
+  it("review: a replaced key is stopped (limit 0) at once (Codex security P2, round 8), and the new one gets the allowance", async () => {
     await assign();
     await register();
     await sync();
     const NEW = "box1newhash0123456789ab";
-    await register(NEW);
-    const response = await aiAllowanceCron(new NextRequest("https://store.faivr.test/api/cron/ai-allowance", { headers: { authorization: `Bearer ${CRON}` } }));
-    expect(await response.json()).toMatchObject({ set: 1, retired: 1, failed: 0 });
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, label: "box 1", administrator: ADMIN, openrouter: openRouterKeys() });
     expect(remote.get(HASH)).toEqual({ limit: 0, limit_reset: "monthly" });
+    const response = await aiAllowanceCron(new NextRequest("https://store.faivr.test/api/cron/ai-allowance", { headers: { authorization: `Bearer ${CRON}` } }));
+    expect(await response.json()).toMatchObject({ set: 1, retired: 0, failed: 0 });
     expect(remote.get(NEW)).toEqual({ limit: 30, limit_reset: "monthly" });
     // stopped once: the next day's run leaves it alone
     calls = [];
@@ -1378,6 +1379,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     remote.delete(HASH); // the management key typed at the prompt belongs to another account
     await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
     expect(await lapses()).toEqual([]);
+    expect((await auditOf("ai_key_unregistered")).at(-1)).toMatchObject({ notFoundAtOpenRouter: true });
     remote.set(HASH, kept); // the day's job, with the store's own key
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
     expect(await lapses()).toEqual([[20_000_000, "2027-01"]]);
@@ -1407,6 +1409,67 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
   });
 
+  it("Codex security P2 (round 8): every replacement with a new hash needs the management key, so the old key stops at once (monthly box too)", async () => {
+    await assign();
+    await register();
+    await sync(); // a box still on the monthly reset
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_replace_needs_management_key" });
+    expect((await holder.pool.query("SELECT key_hash FROM company_os_box_ai_keys")).rows[0].key_hash).toBe(HASH);
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect(remote.get(HASH)).toMatchObject({ limit: 0 });
+  });
+
+  it("round 8 review: a deleted waiting key in a store where no other key reads is retried, and cleared by registering it back and replacing it", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    remote.delete(HASH);
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 0, failed: 1 });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN });
+    const NEW = "box1replacekey0123456789";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ failed: 0 });
+    expect(remote.get(NEW)).toEqual({ limit: 70, limit_reset: null });
+  });
+
+  it("round 8 review: a key on the ledger never synced there, taken off in December and stopped on 1 January, closes December, not January", async () => {
+    await assign();
+    await register();
+    await sync();
+    await ledger();
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    vi.setSystemTime(new Date("2027-01-01T08:00:00.000Z"));
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
+    const NEW = "box1laterkey0123456789ab";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
+  });
+
+  it("round 8 review: a key on the ledger never synced there and taken along by another box is read first and closes the old id's month", async () => {
+    await assign();
+    await register();
+    await sync();
+    await ledger();
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    const reEnrolled = await enrolAgain();
+    await assign(reEnrolled);
+    const kept = remote.get(HASH)!;
+    remote.delete(HASH);
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ status: 404 });
+    expect(await retiredWaiting()).toBe(1);
+    remote.set(HASH, kept);
+    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() });
+    const NEW = "box1laterkey0123456789ab";
+    remote.set(NEW, { limit: 5, limit_reset: null });
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();
@@ -1418,7 +1481,7 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     spend(50); // January: USD 30 allowance + USD 40 balance, USD 50 used: USD 20 left
     const NEW = "box1replacekey0123456789";
     remote.set(NEW, { limit: 5, limit_reset: null });
-    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_settle_needs_management_key" });
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_replace_needs_management_key" });
     await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() });
     await sync();
     expect(remote.get(NEW)).toEqual({ limit: 20, limit_reset: null });

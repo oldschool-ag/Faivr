@@ -189,12 +189,14 @@ describe.skipIf(!url)("AI1 top-ups on Postgres", () => {
     const box4 = randomUUID();
     await admin.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k','pem','box 4',now())", [tenantId, box4]);
     await registerAiKey(admin, { tenantId, instanceId: box4, keyHash: "box4first0123456789abcd", administrator: ADMIN });
+    // a replacement needs the management key (Codex security P2, round 8): a stand-in that stops keys
+    const openrouter = { configured: true, get: async () => ({ limitMicro: null, usageMicro: 0, usageMonthlyMicro: 0, limitReset: "monthly" }), setMonthlyLimit: async () => ({}), setLedgerLimit: async () => ({}) };
     const [a, b] = [await connect(), await connect()];
     try {
       // A registers a new key and holds its transaction open; B registers another one meanwhile
       await a.query("BEGIN");
-      await registerAiKey(a, { tenantId, instanceId: box4, keyHash: "box4seconda123456789ab", administrator: ADMIN });
-      const second = inTransaction(b, () => registerAiKey(b, { tenantId, instanceId: box4, keyHash: "box4thirdb0123456789ab", administrator: ADMIN }));
+      await registerAiKey(a, { tenantId, instanceId: box4, keyHash: "box4seconda123456789ab", administrator: ADMIN, openrouter });
+      const second = inTransaction(b, () => registerAiKey(b, { tenantId, instanceId: box4, keyHash: "box4thirdb0123456789ab", administrator: ADMIN, openrouter }));
       await new Promise((resolve) => setTimeout(resolve, 300));
       await a.query("COMMIT");
       await second;

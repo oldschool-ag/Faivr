@@ -107,12 +107,17 @@ export async function registerAiKey(db, input) {
   // (Codex P2, round 4); refused before anything is written
   // (round 5 review) under the row lock: a stop under way by the day's job is waited for, so the checks
   // below see what it wrote
-  const waiting = (await db.query("SELECT tenant_id,instance_id,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash])).rows[0];
+  const waiting = (await db.query("SELECT tenant_id,instance_id,ledger_since,period_month,usage_snapshot_micro,retired_at FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash])).rows[0];
   const otherBoxLedger = (row) => Boolean(row && ledgerRow(row) && (String(row.tenant_id) !== tenantId || String(row.instance_id) !== instanceId));
+  // round 8 review: a ledger key taken along by another box, also one not synced there yet
+  const takenAlong = (row) => Boolean(row && row.ledger_since && (String(row.tenant_id) !== tenantId || String(row.instance_id) !== instanceId));
   if (otherBoxLedger(waiting) && (!input.openrouter || input.openrouter.configured === false)) throw new OrderError("ai_key_settle_needs_management_key", 409);
   // state table: a key taken along is read before anything is written (a key deleted at OpenRouter is
   // refused here, not after the retirement was claimed)
-  if (otherBoxLedger(waiting)) await input.openrouter.get(hash);
+  if (takenAlong(waiting)) {
+    if (!input.openrouter || input.openrouter.configured === false) throw new OrderError("ai_key_settle_needs_management_key", 409);
+    await input.openrouter.get(hash);
+  }
   // round 4 review: a ledger key waiting to be stopped carries a month that only a box without a key can
   // take on: one with a key of its own would drop it (and its balance, with no record of a lapse)
   const otherKey = previous.rowCount && previous.rows[0].key_hash !== hash;
@@ -134,6 +139,10 @@ export async function registerAiKey(db, input) {
     return Boolean(detail && detail.ledger && detail.periodMonth === currentMonth(now));
   });
   if (closed) throw new OrderError("ai_key_month_closed", 409);
+  // Codex security P2 (round 8): a new key for a box that has one stops the old key at once, on every box
+  // the store touches (a monthly one too): that needs the management key, refused before any write
+  const marked = await mark(db, tenantId, instanceId);
+  if (otherKey && !marked && (!input.openrouter || input.openrouter.configured === false)) throw new OrderError("ai_key_replace_needs_management_key", 409);
   let replaced = null;
   let stopNow = null;
   let oldDeleted = false;
@@ -160,12 +169,12 @@ export async function registerAiKey(db, input) {
     await retire(db, old.key_hash, tenantId, instanceId, admin, now, { balance: 0, ledgerSince: null });
     // Codex security P2 (round 5): with the management key at hand the old key is stopped at once (last,
     // below), so the box cannot spend its rest on both keys until the day's job; never on a marked box
-    if (input.openrouter && input.openrouter.configured !== false && !(await mark(db, tenantId, instanceId))) stopNow = old.key_hash;
+    if (!marked) stopNow = old.key_hash;
   }
   // the same key registered again (a re-enrolled box taking it along) is no longer one to stop, and brings
   // its box's balance and ledger with it (ledger review 6). Claimed in one step (Codex P2, round 2): only a
   // retirement this registration actually removes is carried, never one the day's job has just stopped
-  const carried = (await db.query("DELETE FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL RETURNING tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro", [hash])).rows[0];
+  const carried = (await db.query("DELETE FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL RETURNING tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro,retired_at", [hash])).rows[0];
   // Codex P2 (round 4): the retired key holds its month as it was (period, snapshot, the balance carried
   // into the period). Back on the same box it goes on with exactly that month: this month's top-ups and
   // allowance are read from the box's lines once, never a second time. Another box (a re-enrolled one)
@@ -178,6 +187,10 @@ export async function registerAiKey(db, input) {
     // round 5 review: the old box id's month went along with the key and is closed there, as at a stop
     // (its audit line names the month, so that id takes no new key for it)
     await aiAudit(db, String(carried.tenant_id), String(carried.instance_id), "ai_key_stopped", admin, { ledger: true, periodMonth: monthLabelOf(carried.period_month), movedTo: instanceId }, now);
+  } else if (takenAlong(carried)) {
+    // round 8 review: a key not synced on the ledger yet moves as it is (the new box's first sync counts
+    // this month's use); the old id's month closes all the same, as of the month it was taken off
+    await aiAudit(db, String(carried.tenant_id), String(carried.instance_id), "ai_key_stopped", admin, { ledger: true, periodMonth: currentMonth(new Date(carried.retired_at ?? now)), movedTo: instanceId }, now);
   }
   // Codex P2 (round 3): the same key registered again for the same box (a new label) changes only the label
   // and who registered it; its month (period, snapshot, balance, limit) stays as it is
@@ -283,7 +296,7 @@ export async function unregisterAiKey(db, input) {
       }
     }
     if (unregisteredDeleted) return { tenantId, instanceId, unregistered: true, stopped: false, reason: "not_found_at_openrouter" };
-    const kept = (await db.query("SELECT tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 FOR UPDATE", [row.key_hash])).rows[0];
+    const kept = (await db.query("SELECT tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro,retired_at FROM company_os_retired_ai_keys WHERE key_hash=$1 FOR UPDATE", [row.key_hash])).rows[0];
     await stopRetired(db, row.key_hash, kept, { now, actor: admin, openrouter: input.openrouter });
     return { tenantId, instanceId, unregistered: true, stopped: true };
   }
@@ -319,7 +332,8 @@ async function stopRetired(db, hash, kept, { now, actor, openrouter, deletedOk }
   }
   const gone = deleted ? { deletedAtOpenRouter: true, settledFrom: "stored reading" } : {};
   // a key on the ledger closes its box's month, also one not synced there yet (state table)
-  await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, kept.ledger_since ? { ledger: true, periodMonth: monthLabelOf(kept.period_month) ?? currentMonth(now), lapsedMicro: lapsed, ...gone } : gone, now);
+  // (round 8 review) one never synced there closes the month it was taken off, not the month of the stop
+  await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, kept.ledger_since ? { ledger: true, periodMonth: monthLabelOf(kept.period_month) ?? currentMonth(new Date(kept.retired_at ?? now)), lapsedMicro: lapsed, ...gone } : gone, now);
 }
 
 /** The registered keys with their last limit (never a key). @param {Db} db */
@@ -591,7 +605,7 @@ export async function syncAllAiLimits(pool, input) {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const still = await client.query("SELECT tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
+      const still = await client.query("SELECT tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro,retired_at FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
       if (!still.rowCount) {
         await client.query("COMMIT");
         continue;
@@ -605,7 +619,7 @@ export async function syncAllAiLimits(pool, input) {
       }
       // a 404 is taken as "deleted at OpenRouter" only once another key read fine in this run: the store's
       // management key and address work (state table)
-      await stopRetired(client, hash, still.rows[0], { now: input.now ?? new Date(), actor: input.actor ?? "store (daily sync)", openrouter: input.openrouter, deletedOk: counts.set + counts.unchanged + counts.stopped > 0 });
+      await stopRetired(client, hash, still.rows[0], { now: input.now ?? new Date(), actor: input.actor ?? "store (daily sync)", openrouter: input.openrouter, deletedOk: counts.set + counts.unchanged + counts.stopped + counts.retired > 0 });
       await client.query("COMMIT");
       counts.retired += 1;
     } catch {
