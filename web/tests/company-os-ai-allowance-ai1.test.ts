@@ -1060,6 +1060,15 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ code: "ai_key_month_closed" });
   });
 
+  it("round 6 review: --revoke on a marked box says it stopped nothing (a marked box's key is never touched)", async () => {
+    await assign();
+    await register();
+    await markBox(holder.pool, { tenantId, instanceId: appliance.instanceId, as: "test", administrator: ADMIN });
+    const before = remote.get(HASH);
+    expect(await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys(), revoke: true })).toMatchObject({ unregistered: true, stopped: false, reason: "marked" });
+    expect(remote.get(HASH)).toEqual(before);
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

@@ -246,7 +246,9 @@ export async function unregisterAiKey(db, input) {
   await db.query("DELETE FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2", [tenantId, instanceId]);
   await aiAudit(db, tenantId, instanceId, "ai_key_unregistered", admin, revoke ? { revoke: true } : {}, now);
   // a marked box (test, Old School's own) is never touched; its key waits on the list as before
-  if (revoke && !(await mark(db, tenantId, instanceId))) {
+  if (revoke) {
+    // round 6 review: said plainly when nothing was stopped
+    if (await mark(db, tenantId, instanceId)) return { tenantId, instanceId, unregistered: true, stopped: false, reason: "marked" };
     const kept = (await db.query("SELECT tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 FOR UPDATE", [row.key_hash])).rows[0];
     await stopRetired(db, row.key_hash, kept, { now, actor: admin, openrouter: input.openrouter });
     return { tenantId, instanceId, unregistered: true, stopped: true };
