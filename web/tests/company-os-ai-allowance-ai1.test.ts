@@ -772,7 +772,9 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
     const reEnrolled = randomUUID();
     await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k2','pem','box 1 again',now())", [tenantId, reEnrolled]);
-    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN });
+    // the old box's month is settled when the new box takes the key (Codex P2, round 4): with a reading of it
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_settle_needs_management_key" });
+    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() });
     const row = (await holder.pool.query("SELECT balance_micro,ledger_since FROM company_os_box_ai_keys WHERE instance_id=$1", [reEnrolled])).rows[0];
     expect([Number(row.balance_micro), Boolean(row.ledger_since)]).toEqual([40_000_000, true]);
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 0 });
@@ -788,15 +790,36 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     spend(35); // USD 30 from the allowance, USD 5 from this month's top-up: USD 35 are left
     await expect(unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN })).rejects.toMatchObject({ code: "ai_key_settle_needs_management_key" });
     await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
-    const retired = (await holder.pool.query("SELECT balance_micro FROM company_os_retired_ai_keys WHERE key_hash=$1", [HASH])).rows[0];
-    expect(Number(retired.balance_micro)).toBe(35_000_000);
+    // the retired key keeps its month as it was (Codex P2, round 4): settled when another box takes it or it stops
+    const retired = (await holder.pool.query("SELECT balance_micro,usage_snapshot_micro,period_month FROM company_os_retired_ai_keys WHERE key_hash=$1", [HASH])).rows[0];
+    expect([Number(retired.balance_micro), Number(retired.usage_snapshot_micro), monthLabelOf(retired.period_month)]).toEqual([0, 0, "2026-12"]);
     // re-enrolled the same day: the key goes on from where it stood, with its USD 35
     const reEnrolled = randomUUID();
     await holder.pool.query("INSERT INTO company_os_instance_keys(tenant_id,instance_id,key_id,public_key,label,enrolled_at) VALUES($1,$2,'k2','pem','box 1 again',now())", [tenantId, reEnrolled]);
     await assign(reEnrolled);
-    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN });
+    await registerAiKey(holder.pool, { tenantId, instanceId: reEnrolled, keyHash: HASH, administrator: ADMIN, openrouter: openRouterKeys() });
     expect(await syncAiLimit(holder.pool, { tenantId, instanceId: reEnrolled, openrouter: openRouterKeys() })).toMatchObject({ balanceUsdCents: 3500 });
     expect(remote.get(HASH)).toEqual({ limit: 35 + 30 + 35, limit_reset: null });
+  });
+
+  it("Codex P2 (round 4): a key unregistered and registered again on the same box goes on with its month as it was (no second top-up, no fresh allowance)", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(10); // USD 30 allowance, CHF 50 buys USD 40, USD 10 used: USD 60 left
+    expect(remote.get(HASH)).toEqual({ limit: 0 + 30 + 40, limit_reset: null });
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    await registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: HASH, administrator: ADMIN });
+    await sync();
+    expect(remote.get(HASH)).toEqual({ limit: 0 + 30 + 40, limit_reset: null });
+    // USD 25 more in December (USD 35 in all: USD 5 from the top-up): USD 35 carry into January
+    spend(25);
+    vi.setSystemTime(new Date("2027-01-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ month: "2027-01", balanceUsdCents: 3500 });
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 0 });
+    expect(await lapses()).toEqual([]);
   });
 
   it("Codex P2 (ledger): a key unregistered with a top-up bought this month and then stopped records the lapse of what was left", async () => {
@@ -808,6 +831,18 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
     expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
     expect(await lapses()).toEqual([[40_000_000, "2026-12"]]);
+  });
+
+  it("Codex P2 (round 4): a key stopped by the day's job counts what it used after it was taken off before the rest lapses", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    await unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys() });
+    spend(35); // used before the day's job stops it: USD 30 from the allowance, USD 5 from the top-up
+    expect(await (await cron(`Bearer ${CRON}`)).json()).toMatchObject({ retired: 1 });
+    expect(await lapses()).toEqual([[35_000_000, "2026-12"]]);
   });
 
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {

@@ -103,6 +103,11 @@ export async function registerAiKey(db, input) {
   if (taken.rowCount && (String(taken.rows[0].tenant_id) !== tenantId || String(taken.rows[0].instance_id) !== instanceId)) throw new OrderError("ai_key_registered_for_another_box", 409);
   const now = input.now ?? new Date();
   const previous = await db.query("SELECT key_hash,ledger_since,period_month,usage_snapshot_micro,balance_micro FROM company_os_box_ai_keys WHERE tenant_id=$1 AND instance_id=$2 FOR UPDATE", [tenantId, instanceId]);
+  // a ledger key waiting to be stopped that another box takes along is settled now, with a reading of it
+  // (Codex P2, round 4); refused before anything is written
+  const waiting = (await db.query("SELECT tenant_id,instance_id,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL", [hash])).rows[0];
+  const otherBoxLedger = (row) => Boolean(row && ledgerRow(row) && (String(row.tenant_id) !== tenantId || String(row.instance_id) !== instanceId));
+  if (otherBoxLedger(waiting) && (!input.openrouter || input.openrouter.configured === false)) throw new OrderError("ai_key_settle_needs_management_key", 409);
   let replaced = null;
   if (previous.rowCount && previous.rows[0].key_hash !== hash) {
     const old = previous.rows[0];
@@ -124,7 +129,17 @@ export async function registerAiKey(db, input) {
   // the same key registered again (a re-enrolled box taking it along) is no longer one to stop, and brings
   // its box's balance and ledger with it (ledger review 6). Claimed in one step (Codex P2, round 2): only a
   // retirement this registration actually removes is carried, never one the day's job has just stopped
-  const carried = (await db.query("DELETE FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL RETURNING balance_micro,ledger_since,period_month,usage_snapshot_micro", [hash])).rows[0];
+  const carried = (await db.query("DELETE FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL RETURNING tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro", [hash])).rows[0];
+  // Codex P2 (round 4): the retired key holds its month as it was (period, snapshot, the balance carried
+  // into the period). Back on the same box it goes on with exactly that month: this month's top-ups and
+  // allowance are read from the box's lines once, never a second time. Another box (a re-enrolled one)
+  // gets what was left of the old box's month, settled now, and starts its period here.
+  let carry = { balance: Number(carried?.balance_micro ?? 0), ledgerSince: carried?.ledger_since ?? null, period: carried?.period_month ?? null, snapshot: carried?.usage_snapshot_micro ?? null };
+  if (otherBoxLedger(carried)) {
+    if (!input.openrouter || input.openrouter.configured === false) throw new OrderError("ai_key_settle_needs_management_key", 409);
+    const settled = await settledBalance(db, { ...carried, key_hash: hash }, { tenantId: String(carried.tenant_id), instanceId: String(carried.instance_id), now, openrouter: input.openrouter });
+    carry = { balance: settled.balanceMicro, ledgerSince: carried.ledger_since, period: `${settled.period}-01`, snapshot: settled.usageMicro };
+  }
   // Codex P2 (round 3): the same key registered again for the same box (a new label) changes only the label
   // and who registered it; its month (period, snapshot, balance, limit) stays as it is
   if (previous.rowCount && previous.rows[0].key_hash === hash) {
@@ -136,7 +151,7 @@ export async function registerAiKey(db, input) {
   await db.query(
     "INSERT INTO company_os_box_ai_keys(tenant_id,instance_id,key_hash,label,registered_by,registered_at,balance_micro,ledger_since,period_month,usage_snapshot_micro) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(tenant_id,instance_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,label=EXCLUDED.label,registered_by=EXCLUDED.registered_by,registered_at=EXCLUDED.registered_at,limit_usd_cents=NULL,limit_set_at=NULL,period_month=NULL,usage_snapshot_micro=NULL,limit_micro=NULL",
     // a key taken along by a re-enrolled box goes on from where it stood when it was settled (Codex P2)
-    [tenantId, instanceId, hash, label, admin, now, Number(carried?.balance_micro ?? 0), carried?.ledger_since ?? null, carried?.period_month ?? null, carried?.usage_snapshot_micro ?? null],
+    [tenantId, instanceId, hash, label, admin, now, carry.balance, carry.ledgerSince, carry.period, carry.snapshot],
   );
   if (replaced) {
     await db.query("UPDATE company_os_box_ai_keys SET period_month=$3,usage_snapshot_micro=$4,balance_micro=$5 WHERE tenant_id=$1 AND instance_id=$2",
@@ -168,16 +183,15 @@ export async function unregisterAiKey(db, input) {
   if (!key.rowCount) throw new OrderError("ai_key_not_registered", 404);
   const row = key.rows[0];
   let carry = { balance: Number(row.balance_micro ?? 0), ledgerSince: row.ledger_since ?? null, period: null, snapshot: null };
-  if (row.ledger_since && row.period_month && row.usage_snapshot_micro !== null && row.usage_snapshot_micro !== undefined) {
-    // Codex P2: settle the box's current period first (this month's top-ups and spend), with a reading of
-    // the key: the settled balance goes with the key, and the key goes on from where it stood now
+  if (ledgerRow(row)) {
+    // Codex P2: the box's period is brought up to this month first, with a reading of the key (a month
+    // change the sync has not seen yet). Codex P2 (round 4): the key keeps that month as it is (period,
+    // snapshot, balance carried in); it is settled (this month's top-ups and spend) only when another box
+    // takes it along or the day's job stops it, so the same box taking it back counts nothing twice
     if (!input.openrouter || input.openrouter.configured === false) throw new OrderError("ai_key_settle_needs_management_key", 409);
     const state = await ledgerState(db, row, { tenantId, instanceId, now, openrouter: input.openrouter });
-    const spentNow = Math.max(0, state.remote.usageMicro - state.snapshot);
-    const fromTopUps = Math.max(0, spentNow - state.allowanceMicro);
-    const settled = state.hasPlan ? Math.max(0, state.balance + state.topUpMicro - fromTopUps) : 0;
     if (state.lapseMicro > 0) await writeLedger(db, tenantId, instanceId, state, now, admin);
-    carry = { balance: settled, ledgerSince: row.ledger_since, period: state.period, snapshot: state.remote.usageMicro };
+    carry = { balance: state.balance, ledgerSince: row.ledger_since, period: state.period, snapshot: state.snapshot };
   }
   // the box's balance goes with the key (ledger review 6): back onto the box if the key is registered again,
   // a lapse with a record if the day's job stops it
@@ -238,6 +252,35 @@ function monthsBetween(from, until) {
     if (month > 12) { month = 1; year += 1; }
   }
   return months;
+}
+
+/** A key row on the ledger with its period started. */
+function ledgerRow(row) {
+  return Boolean(row.ledger_since && row.period_month && row.usage_snapshot_micro !== null && row.usage_snapshot_micro !== undefined);
+}
+
+/**
+ * What a retired ledger key's box has left now (Codex P2, round 4): its period's spend up to now paid from
+ * the allowances of the period's months up to this one first, then from the balance carried in plus those
+ * months' top-ups (as at a month change; months the sync missed are added up, as accepted). Reads the key.
+ * @param {Db} db
+ */
+async function settledBalance(db, key, input) {
+  const remote = await input.openrouter.get(key.key_hash);
+  if (remote.usageMicro === null) throw new OrderError("openrouter_usage_missing", 502);
+  const current = currentMonth(input.now);
+  const from = monthLabelOf(key.period_month) ?? current;
+  const months = from < current ? [...monthsBetween(from, current), current] : [current];
+  let allowanceMicro = 0;
+  let topUpMicro = 0;
+  for (const month of months) {
+    const parts = await monthParts(db, input.tenantId, input.instanceId, month);
+    allowanceMicro += parts.allowanceMicro;
+    topUpMicro += parts.topUpMicro;
+  }
+  const spent = Math.max(0, remote.usageMicro - Number(key.usage_snapshot_micro));
+  const balanceMicro = Math.max(0, Number(key.balance_micro ?? 0) + topUpMicro - Math.max(0, spent - allowanceMicro));
+  return { balanceMicro, usageMicro: remote.usageMicro, period: current };
 }
 
 /**
@@ -412,7 +455,7 @@ export async function syncAllAiLimits(pool, input) {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const still = await client.query("SELECT tenant_id,instance_id,balance_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
+      const still = await client.query("SELECT tenant_id,instance_id,balance_micro,ledger_since,period_month,usage_snapshot_micro FROM company_os_retired_ai_keys WHERE key_hash=$1 AND stopped_at IS NULL FOR UPDATE", [hash]);
       if (!still.rowCount) {
         await client.query("COMMIT");
         continue;
@@ -424,11 +467,15 @@ export async function syncAllAiLimits(pool, input) {
         counts.marked += 1;
         continue;
       }
-      await input.openrouter.setMonthlyLimit(hash, 0);
       const now = input.now ?? new Date();
+      // the box's unused top-up balance lapses to Old School with the key (recorded, never refunded): a
+      // ledger key's month is settled first, read just before the key stops (Codex P2, round 4)
+      const kept = still.rows[0];
+      const lapsed = ledgerRow(kept)
+        ? (await settledBalance(client, { ...kept, key_hash: hash }, { tenantId: String(kept.tenant_id), instanceId: String(kept.instance_id), now, openrouter: input.openrouter })).balanceMicro
+        : Number(kept.balance_micro ?? 0);
+      await input.openrouter.setMonthlyLimit(hash, 0);
       await client.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [hash, now]);
-      // the box's unused top-up balance lapses to Old School with the key (recorded, never refunded)
-      const lapsed = Number(still.rows[0].balance_micro ?? 0);
       if (lapsed > 0) {
         await client.query("INSERT INTO company_os_ai_top_up_lapses(id,tenant_id,instance_id,amount_micro,period_month,lapsed_at) VALUES($1,$2,$3,$4,$5,$6)",
           [randomUUID(), String(still.rows[0].tenant_id), String(still.rows[0].instance_id), lapsed, `${currentMonth(now)}-01`, now.toISOString()]);
