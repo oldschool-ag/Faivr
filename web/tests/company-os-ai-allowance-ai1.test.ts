@@ -1508,6 +1508,43 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(HASH)).toEqual(before);
   });
 
+  it("round 9 review: a COMMIT that fails after the server committed keeps the purchase and its limit (the stored answer shows it)", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    const original = holder.pool.query.bind(holder.pool);
+    let failed = false;
+    const spy = vi.spyOn(holder.pool, "query").mockImplementation(((sql: unknown, values?: unknown) => {
+      if (!failed && sql === "COMMIT") {
+        failed = true; // pg-mem keeps what was written: as if the server committed and the answer was lost
+        return Promise.reject(new Error("connection lost"));
+      }
+      return original(sql as string, values as unknown[]);
+    }) as typeof holder.pool.query);
+    const answer = await topUp(2000, "ai-top-up-r9-commit");
+    spy.mockRestore();
+    expect(failed).toBe(true);
+    expect(answer.status).toBe(201);
+    expect(remote.get(HASH)).toEqual({ limit: 30 + 16, limit_reset: null });
+  });
+
+  it("round 9 review: a revoke whose audit line cannot be written leaves the key untouched at OpenRouter", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    const before = { ...remote.get(HASH)! };
+    const original = holder.pool.query.bind(holder.pool);
+    const spy = vi.spyOn(holder.pool, "query").mockImplementation(((sql: unknown, values?: unknown) => {
+      if (typeof sql === "string" && sql.startsWith("INSERT INTO company_os_ai_audit") && Array.isArray(values) && values[3] === "ai_key_stopped") return Promise.reject(new Error("disk full"));
+      return original(sql as string, values as unknown[]);
+    }) as typeof holder.pool.query);
+    await expect(unregisterAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, administrator: ADMIN, openrouter: openRouterKeys(), revoke: true })).rejects.toThrow("disk full");
+    spy.mockRestore();
+    expect(remote.get(HASH)).toEqual(before);
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

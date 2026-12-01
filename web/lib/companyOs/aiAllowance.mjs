@@ -321,19 +321,24 @@ async function stopRetired(db, hash, kept, { now, actor, openrouter, deletedOk }
       [randomUUID(), tenantId, instanceId, lapsed, `${currentMonth(now)}-01`, now.toISOString()]);
   }
   // a key OpenRouter no longer knows is already stopped for good (Codex P2, round 6)
-  let deleted = Boolean(settled?.deleted);
-  if (!deleted) {
-    try {
-      await openrouter.setMonthlyLimit(hash, 0);
-    } catch (error) {
-      if (!(deletedOk && error && error.status === 404)) throw error;
-      deleted = true;
-    }
-  }
-  const gone = deleted ? { deletedAtOpenRouter: true, settledFrom: "stored reading" } : {};
+  const gone = (deleted) => (deleted ? { deletedAtOpenRouter: true, settledFrom: "stored reading" } : {});
   // a key on the ledger closes its box's month, also one not synced there yet (state table)
   // (round 8 review) one never synced there closes the month it was taken off, not the month of the stop
-  await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, kept.ledger_since ? { ledger: true, periodMonth: monthLabelOf(kept.period_month) ?? currentMonth(new Date(kept.retired_at ?? now)), lapsedMicro: lapsed, ...gone } : gone, now);
+  const line = (deleted) => (kept.ledger_since ? { ledger: true, periodMonth: monthLabelOf(kept.period_month) ?? currentMonth(new Date(kept.retired_at ?? now)), lapsedMicro: lapsed, ...gone(deleted) } : gone(deleted));
+  // round 9 review: every write first, OpenRouter last, so a failed write never leaves a key stopped there
+  // while the store still holds it (a revoke the next sync would undo)
+  if (settled?.deleted) {
+    await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, line(true), now);
+    return;
+  }
+  await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, line(false), now);
+  try {
+    await openrouter.setMonthlyLimit(hash, 0);
+  } catch (error) {
+    if (!(deletedOk && error && error.status === 404)) throw error;
+    // already gone at OpenRouter: recorded as such
+    await aiAudit(db, tenantId, instanceId, "ai_key_stopped", actor, line(true), now);
+  }
 }
 
 /** The registered keys with their last limit (never a key). @param {Db} db */

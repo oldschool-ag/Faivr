@@ -461,7 +461,17 @@ export async function topUpForAppliance(input: { tenantId: string; instanceId: s
         "UPDATE company_os_idempotency SET status='completed',response_body=$4,completed_at=now() WHERE tenant_id=$1 AND idempotency_key=$2 AND operation=$3 AND status='processing'",
         [input.tenantId, request.idempotencyKey, request.operation, JSON.stringify(result)],
       );
-      await client.query("COMMIT");
+      try {
+        await client.query("COMMIT");
+      } catch (error) {
+        // round 9 review: the server may have committed and only its answer was lost; the stored answer,
+        // read on another connection, tells. A committed purchase keeps its limit (no stop for a paid top-up)
+        if (request) {
+          const seen = await getPgPool().query("SELECT status FROM company_os_idempotency WHERE tenant_id=$1 AND idempotency_key=$2 AND operation=$3", [input.tenantId, request.idempotencyKey, request.operation]).catch(() => null);
+          if (seen?.rows[0]?.status === "completed") return;
+        }
+        throw error;
+      }
     } });
   } catch (error) {
     await client.query("ROLLBACK");
