@@ -232,7 +232,10 @@ async function ledgerState(db, key, input) {
     rolled = true;
   } else if (period !== current) {
     // every month since the period started counts, also one the sync missed (ledger review 4): its
-    // allowance and its top-ups; the spend since the snapshot is paid from the allowances first
+    // allowance and its top-ups; the spend since the snapshot is paid from the allowances first.
+    // Accepted (supervisor, 1 Dec): when the sync missed more than one month change, the allowances of
+    // those months are added up, so a month's unused allowance can cover a later month's spend, in the
+    // client's favour; OpenRouter gives no usage per past month to split it.
     let allowanceMicro = 0;
     let topUpMicro = 0;
     for (const month of monthsBetween(period, current)) {

@@ -732,6 +732,20 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(HASH)).toEqual({ limit: 10 + 30 + 40, limit_reset: null });
   });
 
+  it("ledger, accepted: when the sync missed a month change, the months' allowances are added up (in the client's favour)", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    // USD 50 used over December and January together; no sync in January. Counted month by month, December
+    // could have used USD 50 (USD 20 of the top-up); added up, USD 60 of allowance cover it: the top-up stays whole
+    spend(50);
+    vi.setSystemTime(new Date("2027-02-02T08:00:00.000Z"));
+    expect(await sync()).toMatchObject({ month: "2027-02", balanceUsdCents: 4000 });
+    expect(remote.get(HASH)).toEqual({ limit: 50 + 30 + 40, limit_reset: null });
+  });
+
   it("ledger review 6: an unregistered key's balance moves with it to the box's new id, or lapses with a record when the key is stopped", async () => {
     await assign();
     await register();
