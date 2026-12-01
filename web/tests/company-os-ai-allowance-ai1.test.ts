@@ -1035,6 +1035,16 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(NEW)).toEqual({ limit: 5, limit_reset: null });
   });
 
+  it("round 5 review: a 404 from a management key that knows neither key (another account) fails the replacement, the old key is not taken as stopped", async () => {
+    await assign();
+    await register();
+    await sync();
+    const NEW = "box1replacekey0123456789";
+    // this management key's account knows neither key: both answer 404
+    remote.delete(HASH);
+    await expect(registerAiKey(holder.pool, { tenantId, instanceId: appliance.instanceId, keyHash: NEW, administrator: ADMIN, openrouter: openRouterKeys() })).rejects.toMatchObject({ status: 404 });
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();

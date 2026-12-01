@@ -192,10 +192,15 @@ export async function registerAiKey(db, input) {
     // it leaves the old key stopped while still registered, and the next sync sets its limit again
     await db.query("UPDATE company_os_retired_ai_keys SET stopped_at=$2 WHERE key_hash=$1", [stopNow, now]);
     await aiAudit(db, tenantId, instanceId, "ai_key_stopped", admin, { replaced: true }, now);
-    // a key already deleted at OpenRouter (a leaked one, the urgent case) is stopped for good (round 5 review)
-    await input.openrouter.setMonthlyLimit(stopNow, 0).catch((error) => {
+    // a key already deleted at OpenRouter (a leaked one, the urgent case) is stopped for good (round 5
+    // review), but only when the same management key reads the new key: a 404 from a key of another account
+    // or a wrong address never passes for a stop
+    try {
+      await input.openrouter.setMonthlyLimit(stopNow, 0);
+    } catch (error) {
       if (!(error && error.status === 404)) throw error;
-    });
+      await input.openrouter.get(hash);
+    }
   }
   return { tenantId, instanceId, label };
 }
