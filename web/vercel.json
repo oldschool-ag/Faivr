@@ -4,7 +4,8 @@
   "framework": "nextjs",
   "crons": [
     { "path": "/api/cron/reconcile-checkouts", "schedule": "*/15 * * * *" },
-    { "path": "/api/cron/ai-allowance", "schedule": "17 0 * * *" }
+    { "path": "/api/cron/ai-allowance", "schedule": "17 0 * * *" },
+    { "path": "/api/cron/ai-allowance?run=evening", "schedule": "47 23 * * *" }
   ],
   "installCommand": "npm ci --include=dev",
   "git": {

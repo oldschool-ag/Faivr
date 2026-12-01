@@ -355,6 +355,8 @@ export async function aiKeys(db) {
 }
 
 const MICRO_PER_CENT = 10_000;
+/** How close to a month change the evening run stops the keys of contracts that end with it. */
+const ENDING_WINDOW_MS = 30 * 60 * 1000;
 
 /**
  * AI1 ledger: what a month gives a box, in micro-dollars: its workflows' allowance (each whole; it does not
@@ -544,6 +546,24 @@ export async function syncAiLimit(db, input) {
   // as Old School made it; after its plan ended, the key stops (limit 0),
   // so a box whose contract ended does not keep spending Old School's credit.
   if (!allowance.hasPlan && !(await hadPlan(db, input.tenantId, input.instanceId, now))) return { state: "no_plan" };
+  // Codex security P2 (round 10): in the last half hour of a month (the evening run, 23:47 UTC), a box whose
+  // plan holds no day of the next month has its key stopped now, before OpenRouter's monthly reset at 00:00
+  // gives a monthly key a fresh month: a monthly key to 0, a ledger key at its usage. The month change's sync
+  // then settles the ledger and records the lapse as before
+  const soon = currentMonth(new Date(now.getTime() + ENDING_WINDOW_MS));
+  if (allowance.hasPlan && soon !== currentMonth(now) && !(await planInMonth(db, input.tenantId, input.instanceId, parseMonth(soon)))) {
+    const hash = key.rows[0].key_hash;
+    const remote = await input.openrouter.get(hash);
+    const ledgerKey = Boolean(key.rows[0].ledger_since);
+    if (ledgerKey && remote.usageMicro === null) throw new OrderError("openrouter_usage_missing", 502);
+    const differs = ledgerKey ? remote.limitMicro !== remote.usageMicro || remote.limitReset !== null : remote.limitUsdCents !== 0 || remote.limitReset !== "monthly";
+    if (differs) {
+      if (ledgerKey) await input.openrouter.setLedgerLimit(hash, remote.usageMicro);
+      else await input.openrouter.setMonthlyLimit(hash, 0);
+      await aiAudit(db, input.tenantId, input.instanceId, "ai_limit_set", input.actor ?? "store (daily sync)", { month: allowance.month, planEnds: true, reason: "the contract ends at the month change", ...(ledgerKey ? { limitMicro: remote.usageMicro } : { limitUsdCents: 0 }) }, now);
+    }
+    return { state: differs ? "stopped" : "unchanged", month: allowance.month, limitUsdCents: ledgerKey ? Math.floor(Number(remote.usageMicro) / MICRO_PER_CENT) : 0, ending: true };
+  }
   if (key.rows[0].ledger_since) {
     // AI1 ledger: OpenRouter takes the limit first; the ledger is written only once it did
     const state = await ledgerState(db, key.rows[0], { tenantId: input.tenantId, instanceId: input.instanceId, now, openrouter: input.openrouter });

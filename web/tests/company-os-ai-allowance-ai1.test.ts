@@ -1545,6 +1545,44 @@ describe("AI1 store: the box's AI allowance, its key limit and top-ups", () => {
     expect(remote.get(HASH)).toEqual(before);
   });
 
+  it("Codex security P2 (round 10): the evening run before the month change stops the key of a box whose contract ends (monthly key)", async () => {
+    await assign(appliance.instanceId, { endsOn: "2026-12-31" });
+    await register();
+    await sync();
+    expect(remote.get(HASH)).toEqual({ limit: 30, limit_reset: "monthly" });
+    vi.setSystemTime(new Date("2026-12-31T23:47:00.000Z"));
+    expect(await sync()).toMatchObject({ state: "stopped" });
+    expect(remote.get(HASH)).toEqual({ limit: 0, limit_reset: "monthly" });
+  });
+
+  it("Codex security P2 (round 10): the evening run stops a ledger key at its usage; the lapse is recorded at the month change", async () => {
+    await assign(appliance.instanceId, { endsOn: "2026-12-31" });
+    await register();
+    await ledger();
+    await sync();
+    await topUp(5000);
+    spend(10);
+    vi.setSystemTime(new Date("2026-12-31T23:47:00.000Z"));
+    expect(await sync()).toMatchObject({ state: "stopped" });
+    expect(remote.get(HASH)).toEqual({ limit: 10, limit_reset: null });
+    expect(await lapses()).toEqual([]);
+    vi.setSystemTime(new Date("2027-01-01T00:17:00.000Z"));
+    await sync();
+    expect(await lapses()).toEqual([[40_000_000, "2027-01"]]);
+    expect(remote.get(HASH)).toEqual({ limit: 10, limit_reset: null });
+  });
+
+  it("Codex security P2 (round 10): the evening run leaves a box whose plan goes on untouched", async () => {
+    await assign();
+    await register();
+    await ledger();
+    await sync();
+    const before = { ...remote.get(HASH)! };
+    vi.setSystemTime(new Date("2026-12-31T23:47:00.000Z"));
+    expect(await sync()).toMatchObject({ state: "unchanged" });
+    expect(remote.get(HASH)).toEqual(before);
+  });
+
   it("Codex P2 (round 2): a new key for a box on the ledger goes on with what the box has left this month, never a fresh month", async () => {
     await assign();
     await register();
