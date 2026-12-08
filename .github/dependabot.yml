@@ -42,15 +42,21 @@ updates:
           - "minor"
           - "patch"
     ignore:
-      # eslint-config-next 16.3.8 predates Next's ESLint 10 compatibility
-      # patches. Revisit with Next/config >=16.4 after lint, install and CI are
-      # clean against the then-current TypeScript toolchain.
+      # ESLint 10: checked 2026-12-08 with eslint-config-next 16.5.1. Our lint
+      # passes on ESLint 10.16.0, but eslint-config-next pulls in
+      # eslint-plugin-react 7.37.5, eslint-plugin-import 2.32.0 and
+      # eslint-plugin-jsx-a11y 6.10.2, whose peer range ends at ESLint 9, so
+      # npm ci warns (ERESOLVE). Revisit when those three plugins (or
+      # eslint-config-next) declare ESLint 10 and npm ci is warning-free.
       - dependency-name: "eslint"
         versions:
           - ">=10.0.0 <11.0.0"
-      # Next 16.4 can build with TypeScript 7, but its bundled
-      # typescript-eslint 8.71.x declares TypeScript <6.1. Revisit when that
-      # peer range officially includes 7 and npm ci is warning-free.
+      # TypeScript 7: checked 2026-12-08. typescript-eslint 8.75.0 and
+      # eslint-config-next 16.5.1 both declare TypeScript <6.1.0, and
+      # typescript-eslint stops with "does not support TS 7.0" (tracking:
+      # typescript-eslint issue 10940). tsc 7 also needs tsconfig's target
+      # raised from ES5. Revisit when typescript-eslint and eslint-config-next
+      # declare TypeScript 7 support.
       - dependency-name: "typescript"
         versions:
           - ">=7.0.0 <8.0.0"
