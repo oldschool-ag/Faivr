@@ -566,10 +566,21 @@ export async function abandonBundleCheckout(target: string | StaleCheckoutScope,
     const changed = await q.query(`${update} WHERE id=$1 AND ${unrecorded}`, [target]);
     return changed.rowCount ?? 0;
   }
-  // Recheck eligibility in the UPDATE in case a provider ID arrived during the batch selection.
-  const changed = "limit" in target
-    ? await q.query(`${update} WHERE ${stale} AND id IN (SELECT s.id FROM company_os_bundle_subscriptions s WHERE ${stale} ORDER BY s.created_at,s.id LIMIT $1) RETURNING id`, [Math.max(1, Math.min(target.limit, 100))])
-    : await q.query(`${update} WHERE tenant_id=$1 AND instance_id=$2 AND bundle_id=$3 AND copy_number=$4 AND ${stale} RETURNING id`, [target.tenantId, target.instanceId, target.bundleId, target.copyNumber]);
+  let changed;
+  if ("limit" in target) {
+    const limit = Math.max(1, Math.min(target.limit, 100));
+    const batch = await q.query(`SELECT id FROM company_os_bundle_subscriptions WHERE ${stale} ORDER BY created_at,id LIMIT $1`, [limit]);
+    if (!batch.rows.length) return 0;
+    // A provider ID or another cleanup can win between selection and update.
+    const ids = batch.rows.map(row => row.id);
+    const placeholders = ids.map((_, index) => `$${index + 1}`).join(",");
+    changed = await q.query(`${update} WHERE id IN (${placeholders}) AND ${stale} RETURNING id`, ids);
+  } else {
+    changed = await q.query(
+      `${update} WHERE tenant_id=$1 AND instance_id=$2 AND bundle_id=$3 AND copy_number=$4 AND ${stale} RETURNING id`,
+      [target.tenantId, target.instanceId, target.bundleId, target.copyNumber],
+    );
+  }
   changed.rows.forEach(() => console.info("[faivr-store] checkout_abandoned missing_provider_checkout_id"));
   return changed.rows.length;
 }
