@@ -14,7 +14,7 @@ export function stripeApiOrigin() {
 
 async function stagedStripeRequest(url:string,init:RequestInit):Promise<{ok:boolean;value:Record<string,unknown>}> {
   const body=init.body instanceof URLSearchParams?init.body.toString():typeof init.body==="string"?init.body:"";
-  const response=await stagedProviderRequest({url:new URL(url),method:init.method,headers:init.headers as Record<string,string>|undefined,body});
+  const response=await stagedProviderRequest({url:new URL(url),method:init.method,signal:init.signal ?? undefined,headers:init.headers as Record<string,string>|undefined,body});
   return {ok:response.status>=200&&response.status<300,value:JSON.parse(response.body.toString("utf8")) as Record<string,unknown>};
 }
 
@@ -23,13 +23,12 @@ async function stripeRequest(path:string, init:RequestInit={}) {
   if(!key) throw new Error("stripe_not_configured");
   const origin=stripeApiOrigin();
   const requestInit={...init,headers:{Authorization:`Bearer ${key}`,"Content-Type":"application/x-www-form-urlencoded",...(init.headers||{})}};
-  let ok:boolean,value:Record<string,unknown>;
-  if(origin==="https://api.stripe.com"){
-    const response=await fetch(`${origin}/v1/${path}`,requestInit);
-    ok=response.ok;value=await response.json() as Record<string,unknown>;
-  }else{
-    ({ok,value}=await stagedStripeRequest(`${origin}/v1/${path}`,requestInit));
-  }
+  const { ok, value } = await withProviderTimeout("stripe", init.signal, async (signal) => {
+    const url = `${origin}/v1/${path}`;
+    if (origin !== "https://api.stripe.com") return stagedStripeRequest(url, { ...requestInit, signal });
+    const response = await fetch(url, { ...requestInit, signal });
+    return { ok: response.ok, value: await response.json() as Record<string, unknown> };
+  });
   if(!ok) throw new Error(typeof value.error==="object"&&value.error&&"message" in value.error?String((value.error as {message:unknown}).message):"stripe_provider_error");
   return value;
 }
@@ -41,17 +40,19 @@ export async function createCheckoutSession(input:{priceId:string;installationId
   if(input.description){body.set("metadata[description]",input.description);body.set("subscription_data[metadata][description]",input.description);}
   return stripeRequest("checkout/sessions",{method:"POST",body});
 }
-export async function retrieveCheckoutSession(id:string){return stripeRequest(`checkout/sessions/${encodeURIComponent(id)}`);}
+export async function retrieveCheckoutSession(id: string, signal?: AbortSignal) {
+  return stripeRequest(`checkout/sessions/${encodeURIComponent(id)}`, { signal });
+}
 export async function scheduleSubscriptionCancellation(id:string,idempotencyKey:string){
   return stripeRequest(`subscriptions/${encodeURIComponent(id)}`,{method:"POST",headers:{"Idempotency-Key":idempotencyKey},body:new URLSearchParams({cancel_at_period_end:"true"})});
 }
 
 // --- T6b.1: the Stripe implementation of the billing-provider interface ------------------------
-// The functions above are the T6b code, moved here unchanged; the adapter below puts them behind
-// the interface so the store's state machine never sees a provider.
+// The adapter keeps the T6b functions behind the interface so the store stays provider-neutral.
 
 import { stripeConfig } from "./config";
 import {
+  withProviderTimeout,
   BillingWebhookPayloadError,
   BillingWebhookSignatureError,
   isoOrNull,
@@ -82,8 +83,8 @@ export function stripeSubscriptionState(status: unknown, cancelAtPeriodEnd: unkn
   }
 }
 
-export async function retrieveSubscription(id: string) {
-  return stripeRequest(`subscriptions/${encodeURIComponent(id)}`);
+export async function retrieveSubscription(id: string, signal?: AbortSignal) {
+  return stripeRequest(`subscriptions/${encodeURIComponent(id)}`, { signal });
 }
 
 export async function createBillingPortalSession(customerId: string, returnUrl: string | null) {
@@ -138,8 +139,8 @@ export class StripeBillingProvider implements BillingProvider {
     return { checkoutId: provider.id, url: provider.url };
   }
 
-  async readSubscription(providerSubscriptionId: string, _options?: { signal?: AbortSignal }): Promise<ProviderSubscription> {
-    const value = await retrieveSubscription(providerSubscriptionId);
+  async readSubscription(providerSubscriptionId: string, options?: { signal?: AbortSignal }): Promise<ProviderSubscription> {
+    const value = await retrieveSubscription(providerSubscriptionId, options?.signal);
     return {
       providerSubscriptionId,
       providerCustomerId: stringOrNull(value.customer),
@@ -150,8 +151,8 @@ export class StripeBillingProvider implements BillingProvider {
     };
   }
 
-  async readCheckout(providerCheckoutId: string, _options?: { signal?: AbortSignal }): Promise<ProviderCheckout> {
-    const value = await retrieveCheckoutSession(providerCheckoutId);
+  async readCheckout(providerCheckoutId: string, options?: { signal?: AbortSignal }): Promise<ProviderCheckout> {
+    const value = await retrieveCheckoutSession(providerCheckoutId, options?.signal);
     const status = stringOrNull(value.status)?.toLowerCase();
     const subscriptionId = stringOrNull(value.subscription);
     if (subscriptionId && ["complete", "paid"].includes(status ?? "")) return { state: "active", providerSubscriptionId: subscriptionId, providerCustomerId: stringOrNull(value.customer) };

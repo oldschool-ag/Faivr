@@ -126,6 +126,35 @@ describe.each(SCENARIOS)("billing provider contract: $name", (scenario) => {
     for (const key of ENV_KEYS) delete process.env[key];
   });
 
+  it("bounds the response body even with a caller signal", async () => {
+    const caller = new AbortController();
+    vi.mocked(fetch).mockImplementationOnce(async (_url, init) => new Response(new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason));
+      },
+    })));
+    vi.useFakeTimers();
+    try {
+      const result = provider.readSubscription("subscription", { signal: caller.signal });
+      const timeout = expect(result).rejects.toMatchObject({ name: "BillingProviderError", message: `${scenario.name}_provider_timeout`, status: 504 });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await timeout;
+      expect(caller.signal.aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("honors an earlier reconciliation abort without reporting a provider timeout", async () => {
+    const caller = new AbortController();
+    vi.mocked(fetch).mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+    }));
+    const result = provider.readCheckout("checkout", { signal: caller.signal });
+    caller.abort(new Error("reconciliation stopped"));
+    await expect(result).rejects.toBe(caller.signal.reason);
+  });
+
   it("creates one checkout for one bundle and one appliance and returns the URL for the browser", async () => {
     answers.push(scenario.checkoutAnswer());
     const created = await provider.createCheckout({ bundle: BUNDLE, subscriptionId: IDS.subscription, tenantId: IDS.tenant, instanceId: IDS.instance, ownerAccountId: IDS.tenant, ownerEmail: "owner@example.test", copyNumber: 2, description: "Design review — second copy", successUrl: "https://store.faivr.test/store/checkout/success", cancelUrl: "https://store.faivr.test/store/checkout/cancel" });

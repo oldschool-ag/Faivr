@@ -143,6 +143,7 @@ export async function storeCheckoutSessions(req: NextRequest) {
         const row = await bundleForCheckout(parsed.data.bundleId);
         const bundle = billingBundle(row);
         const selected = await checkoutCopySelection(auth.principal.tenantId, auth.principal.instanceId, bundle.id, { copyNumber: parsed.data.copyNumber, installationId: parsed.data.installationId });
+        await abandonBundleCheckout({ tenantId: auth.principal.tenantId, instanceId: auth.principal.instanceId, bundleId: bundle.id, copyNumber: selected.copyNumber });
         const existing = await liveSubscriptionForCopy(auth.principal.tenantId, auth.principal.instanceId, bundle.id, selected.copyNumber);
         if (existing) throw new StoreError(`subscription_exists:${existing.id}`, 409);
         const reference = provider.productReference(bundle);

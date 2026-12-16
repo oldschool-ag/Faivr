@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const holder = vi.hoisted(() => ({ pool: null as unknown as import("pg").Pool }));
 vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 
-import { canonicalSignedMessage, verifyMessageSignature } from "@/lib/companyOs/auth";
+import { canonicalJson, canonicalSignedMessage, sha256, verifyMessageSignature } from "@/lib/companyOs/auth";
 import { addPackageToBundle, enrolPublisher, issueEnrolmentCode, upsertBundle } from "@/lib/companyOs/privateStore";
 import { keyIdFor, loadEd25519PublicKey } from "@/lib/companyOs/publisherKeys";
 import { enrol, storeCatalog, storeCheckoutSessions, storeInstallations, storeSubscriptionCancel, storeSubscriptions } from "@/app/api/company-os/v1/storeHandlers";
@@ -157,6 +157,88 @@ describe("the private Truchsess store billed through Polar", () => {
   async function poll(query: string) {
     return (await bodyOf(await storeSubscriptions(signedRequest(appliance, "GET", `/api/company-os/v1/store/subscriptions?${query}`)))).subscription as Record<string, unknown>;
   }
+
+  function attemptCheckout(body = envelope(appliance, { bundleId: BUNDLE })) {
+    return storeCheckoutSessions(signedRequest(appliance, "POST", "/api/company-os/v1/store/checkout-sessions", body, { idempotencyKey: body.idempotencyKey }));
+  }
+
+  it("ends a hanging Polar checkout after ten seconds and accepts a same-key retry", async () => {
+    await enrolAppliance();
+    const body = envelope(appliance, { bundleId: BUNDLE });
+    const started = Promise.withResolvers<AbortSignal>();
+    vi.mocked(fetch).mockImplementationOnce((_url, init) => {
+      started.resolve(init!.signal!);
+      return new Promise<Response>(() => {}); // Never answers, even on abort.
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const first = attemptCheckout(body);
+    try {
+      const signal = await started.promise;
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+    const response = await first;
+    expect(response.status).toBe(504);
+    expect(await bodyOf(response)).toEqual({ error: "polar_provider_timeout" });
+    const beforeRetry = await holder.pool.query("SELECT subscription_state,provider_checkout_id FROM company_os_bundle_subscriptions");
+    expect(beforeRetry.rows).toEqual([{ subscription_state: "cancelled", provider_checkout_id: null }]);
+    answers.push(jsonResponse(JSON.stringify({ id: POLAR.checkout, url: "https://sandbox.polar.sh/checkout/retry" }), 201));
+    expect((await attemptCheckout(body)).status).toBe(201);
+  });
+
+  async function interruptedCheckout(minutes: number, checkoutId: string | null = null, target = appliance, copy = 1) {
+    const id = randomUUID();
+    await holder.pool.query(
+      "INSERT INTO company_os_bundle_subscriptions(id,tenant_id,instance_id,bundle_id,copy_number,billing_provider,provider_checkout_id,subscription_state,created_at) VALUES($1,$2,$3,$4,$5,'polar',$6,'checkout_pending',$7)",
+      [id, target.tenantId, target.instanceId, BUNDLE, copy, checkoutId, new Date(Date.now() - minutes * 60_000)],
+    );
+    return id;
+  }
+
+  it("releases only the interrupted checkout for this box and copy after 15 minutes", async () => {
+    await enrolAppliance();
+    const other = await enrolAdditionalBox("Another box");
+    const stuck = await interruptedCheckout(16);
+    const otherBox = await interruptedCheckout(16, null, other);
+    const otherCopy = await interruptedCheckout(16, null, appliance, 2);
+    await subscribe();
+    const cancelled = await holder.pool.query("SELECT id FROM company_os_bundle_subscriptions WHERE subscription_state='cancelled'");
+    expect(cancelled.rows).toEqual([{ id: stuck }]);
+    for (const id of [otherBox, otherCopy]) {
+      const row = await holder.pool.query("SELECT subscription_state FROM company_os_bundle_subscriptions WHERE id=$1", [id]);
+      expect(row.rows[0].subscription_state).toBe("checkout_pending");
+    }
+  });
+
+  it.each([[5, null], [16, POLAR.checkout]] as const)("keeps the reservation at %i minutes with checkout ID %s", async (minutes, id) => {
+    await enrolAppliance();
+    const existing = await interruptedCheckout(minutes, id);
+    const response = await attemptCheckout();
+    expect(response.status).toBe(409);
+    expect(await bodyOf(response)).toEqual({ error: `subscription_exists:${existing}` });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("recovers a killed checkout with the same key and body while protecting fresh keys and different bodies", async () => {
+    await enrolAppliance();
+    const body = envelope(appliance, { bundleId: BUNDLE });
+    await interruptedCheckout(16);
+    await holder.pool.query(
+      "INSERT INTO company_os_idempotency(tenant_id,idempotency_key,operation,request_hash,status) VALUES($1,$2,'store.checkout.create',$3,'processing')",
+      [tenantId, body.idempotencyKey, sha256(canonicalJson(body))],
+    );
+    expect(await bodyOf(await attemptCheckout(body))).toEqual({ error: "idempotency_request_in_progress" });
+    await holder.pool.query("UPDATE company_os_idempotency SET created_at=now()-interval '16 minutes' WHERE idempotency_key=$1", [body.idempotencyKey]);
+    expect(await bodyOf(await attemptCheckout({ ...body, requestId: randomUUID() }))).toEqual({ error: "idempotency_key_reused_with_different_body" });
+    answers.push(jsonResponse(JSON.stringify({ id: POLAR.checkout, url: "https://sandbox.polar.sh/checkout/retry" }), 201));
+    expect((await attemptCheckout(body)).status).toBe(201);
+    expect((await attemptCheckout(body)).status).toBe(201);
+    expect(calls).toHaveLength(1);
+  });
 
   it("runs subscribe, Polar's activation, install, uninstall with receipt, cancellation and the end of billing in order", async () => {
     await enrolAppliance();

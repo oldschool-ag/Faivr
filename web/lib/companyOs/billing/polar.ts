@@ -2,6 +2,7 @@ import { webhooks } from "@polar-sh/sdk/2026-10";
 import { POLAR_API_VERSION, polarConfig, type PolarConfig } from "./config";
 import {
   BillingProviderError,
+  withProviderTimeout,
   BillingWebhookPayloadError,
   BillingWebhookSignatureError,
   isoOrNull,
@@ -77,8 +78,10 @@ export class PolarBillingProvider implements BillingProvider {
       Accept: "application/json",
     };
     if (init.body !== undefined) headers["Content-Type"] = "application/json";
-    const response = await fetch(`${this.config.apiOrigin}${path}`, { method: init.method ?? "GET", headers, body: init.body === undefined ? undefined : JSON.stringify(init.body), signal: init.signal });
-    const text = await response.text();
+    const { response, text } = await withProviderTimeout(this.name, init.signal, async (signal) => {
+      const response = await fetch(`${this.config.apiOrigin}${path}`, { method: init.method ?? "GET", headers, body: init.body === undefined ? undefined : JSON.stringify(init.body), signal });
+      return { response, text: await response.text() };
+    });
     let value: unknown = {};
     if (text) {
       try {
