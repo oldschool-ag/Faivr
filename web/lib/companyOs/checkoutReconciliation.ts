@@ -1,6 +1,6 @@
 import { getPgPool } from "@/lib/postgres";
 import { billingProviderFor } from "@/lib/companyOs/billing";
-import { markBundleCheckoutChecked, pendingBundleCheckouts, reconcileBundleCheckout } from "@/lib/companyOs/privateStore";
+import { abandonBundleCheckout, markBundleCheckoutChecked, pendingBundleCheckouts, reconcileBundleCheckout } from "@/lib/companyOs/privateStore";
 
 export type CheckoutReconcileResult = { checked: number; activated: number; abandoned: number; pending: number; providerErrors: number };
 
@@ -19,8 +19,10 @@ async function within<T>(request: (signal: AbortSignal) => Promise<T>, milliseco
 
 /** Reconciles only aged pending checkouts in an explicit box scope, or a bounded cron batch. */
 export async function reconcilePendingCheckouts(scope: { tenantId?: string; instanceId?: string; limit?: number; deadlineMs?: number }): Promise<CheckoutReconcileResult> {
+  // Only the global cron sweeps missing IDs. Catalog reads retain the existing F13 scope.
+  const abandoned = scope.tenantId || scope.instanceId ? 0 : await abandonBundleCheckout({ limit: scope.limit ?? 50 });
   const pending = await pendingBundleCheckouts(scope);
-  const result: CheckoutReconcileResult = { checked: pending.length, activated: 0, abandoned: 0, pending: 0, providerErrors: 0 };
+  const result: CheckoutReconcileResult = { checked: pending.length + abandoned, activated: 0, abandoned, pending: 0, providerErrors: 0 };
   const deadline = Date.now() + Math.max(1_000, scope.deadlineMs ?? 45_000);
   for (const checkout of pending) {
     if (Date.now() >= deadline) break;
