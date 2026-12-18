@@ -54,6 +54,14 @@ updates:
       - dependency-name: "typescript"
         versions:
           - ">=7.0.0 <8.0.0"
+      # @polar-sh/sdk 1.1.0 and newer require Node 24 ("engines": ">=24"),
+      # while web/package.json declares Node >=22 and the Vercel runtime
+      # version is a project setting. Revisit when the site moves to Node 24
+      # (engines, Vercel project and CI together). The Polar webhook signature
+      # check depends on this package, so update it alone, not in a group.
+      - dependency-name: "@polar-sh/sdk"
+        versions:
+          - ">=1.1.0"
       # Tailwind 4 changes the PostCSS plugin and CSS/config model. Revisit when
       # FAIVR schedules that migration and its visual regression review.
       - dependency-name: "tailwindcss"
