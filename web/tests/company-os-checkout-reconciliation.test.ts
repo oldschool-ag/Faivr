@@ -5,6 +5,7 @@ const holder = vi.hoisted(() => ({ pool: null as unknown as import("pg").Pool })
 vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 
 import { activateBundleSubscription, catalogForAppliance, liveSubscription, pendingBundleCheckouts, reconcileBundleCheckout } from "@/lib/companyOs/privateStore";
+import { reconcilePendingCheckouts } from "@/lib/companyOs/checkoutReconciliation";
 import { createStoreDb } from "./helpers/companyOsStoreDb";
 
 const tenantId = "11111111-1111-4111-8111-111111111111";
@@ -29,6 +30,26 @@ describe("checkout reconciliation and box scoping", () => {
     );
     return id;
   }
+
+  it("sweeps old reservations without a provider ID once per change in bounded cron batches", async () => {
+    const old = await pending(firstBox, "2000-01-01T00:00:00.000Z");
+    const empty = await pending(secondBox, "2000-01-01T00:00:00.000Z");
+    const recent = await pending(firstBox, new Date().toISOString());
+    await holder.pool.query("UPDATE company_os_bundle_subscriptions SET provider_checkout_id=NULL");
+    await holder.pool.query("UPDATE company_os_bundle_subscriptions SET provider_checkout_id='' WHERE id=$1", [empty]);
+    const log = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      for (const count of [1, 1, 0]) {
+        expect(await reconcilePendingCheckouts({ limit: 1 })).toMatchObject({ checked: count, abandoned: count, providerErrors: 0 });
+      }
+      expect(log.mock.calls).toEqual(Array(2).fill(["[faivr-store] checkout_abandoned missing_provider_checkout_id"]));
+      const rows = await holder.pool.query("SELECT id FROM company_os_bundle_subscriptions WHERE subscription_state='cancelled'");
+      expect(rows.rows.map(row => row.id).sort()).toEqual([old, empty].sort());
+      expect((await liveSubscription(tenantId, firstBox, bundleId))?.id).toBe(recent);
+    } finally {
+      log.mockRestore();
+    }
+  });
 
   it("keeps checkout reuse and status polling scoped to the requesting box", async () => {
     const first = await pending(firstBox);

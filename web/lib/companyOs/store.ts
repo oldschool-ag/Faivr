@@ -61,7 +61,14 @@ export async function idempotent<T>(
         "idempotency_key_reused_with_different_body",
       );
     if (row.status === "completed") return row.response_body as T;
-    throw new IdempotencyInProgress("idempotency_request_in_progress");
+    // A killed checkout cannot release its key. Only one identical retry may reclaim it
+    // after the in-flight window, and it still has to pass the live-copy check.
+    if (operation !== "store.checkout.create") throw new IdempotencyInProgress("idempotency_request_in_progress");
+    const reclaimed = await pool.query(
+      "UPDATE company_os_idempotency SET created_at=now(),expires_at=now()+interval '30 days' WHERE tenant_id=$1 AND idempotency_key=$2 AND operation=$3 AND request_hash=$4 AND status='processing' AND created_at < now()-interval '15 minutes' RETURNING idempotency_key",
+      [tenantId, key, operation, bodyHash],
+    );
+    if (!reclaimed.rowCount) throw new IdempotencyInProgress("idempotency_request_in_progress");
   }
   try {
     const value = await fn();

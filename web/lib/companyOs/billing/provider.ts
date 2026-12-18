@@ -139,6 +139,24 @@ export class BillingProviderError extends Error {
   }
 }
 
+/** Keep the deadline active through response body reads, including when a caller has its own deadline. */
+export async function withProviderTimeout<T>(provider: BillingProviderName, caller: AbortSignal | null | undefined, request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const deadline = new AbortController();
+  const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal;
+  // Also settle the caller if the transport ignores cancellation.
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    const error = new BillingProviderError(`${provider}_provider_timeout`, 504);
+    timeout.reject(error);
+    deadline.abort(error);
+  }, 10_000);
+  try {
+    return await Promise.race([request(signal), timeout.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function paidCopyDescription(functionName: string, copyNumber: number): string {
   if (copyNumber === 1) return functionName;
   return `${functionName} — ${copyNumber === 2 ? "second copy" : `copy ${copyNumber}`}`;

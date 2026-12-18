@@ -554,8 +554,35 @@ export async function recordBundleCheckout(subscriptionId: string, providerCheck
   await db(client).query("UPDATE company_os_bundle_subscriptions SET provider_checkout_id=$2,updated_at=now() WHERE id=$1", [subscriptionId, providerCheckoutId]);
 }
 
-export async function abandonBundleCheckout(subscriptionId: string, client?: Queryable) {
-  await db(client).query("UPDATE company_os_bundle_subscriptions SET subscription_state='cancelled',stopped_at=now(),updated_at=now() WHERE id=$1 AND subscription_state='checkout_pending' AND provider_subscription_id IS NULL", [subscriptionId]);
+type StaleCheckoutScope = { tenantId: string; instanceId: string; bundleId: string; copyNumber: number } | { limit: number };
+
+/** Release a failed attempt immediately, or recover unrecorded checkouts after the in-flight window. */
+export async function abandonBundleCheckout(target: string | StaleCheckoutScope, client?: Queryable) {
+  const unrecorded = "subscription_state='checkout_pending' AND provider_subscription_id IS NULL AND (provider_checkout_id IS NULL OR provider_checkout_id='')";
+  const stale = `${unrecorded} AND created_at < now()-interval '15 minutes'`;
+  const update = "UPDATE company_os_bundle_subscriptions SET subscription_state='cancelled',stopped_at=now(),updated_at=now()";
+  const q = db(client);
+  if (typeof target === "string") {
+    const changed = await q.query(`${update} WHERE id=$1 AND ${unrecorded}`, [target]);
+    return changed.rowCount ?? 0;
+  }
+  let changed;
+  if ("limit" in target) {
+    const limit = Math.max(1, Math.min(target.limit, 100));
+    const batch = await q.query(`SELECT id FROM company_os_bundle_subscriptions WHERE ${stale} ORDER BY created_at,id LIMIT $1`, [limit]);
+    if (!batch.rows.length) return 0;
+    // A provider ID or another cleanup can win between selection and update.
+    const ids = batch.rows.map(row => row.id);
+    const placeholders = ids.map((_, index) => `$${index + 1}`).join(",");
+    changed = await q.query(`${update} WHERE id IN (${placeholders}) AND ${stale} RETURNING id`, ids);
+  } else {
+    changed = await q.query(
+      `${update} WHERE tenant_id=$1 AND instance_id=$2 AND bundle_id=$3 AND copy_number=$4 AND ${stale} RETURNING id`,
+      [target.tenantId, target.instanceId, target.bundleId, target.copyNumber],
+    );
+  }
+  changed.rows.forEach(() => console.info("[faivr-store] checkout_abandoned missing_provider_checkout_id"));
+  return changed.rows.length;
 }
 
 export type PendingBundleCheckout = {
@@ -569,7 +596,7 @@ export type PendingBundleCheckout = {
 /** Pending checkouts older than 15 minutes. Customer data is intentionally not selected. */
 export async function pendingBundleCheckouts(filter: { tenantId?: string; instanceId?: string; limit?: number } = {}, client?: Queryable): Promise<PendingBundleCheckout[]> {
   const limit = Math.max(1, Math.min(filter.limit ?? 50, 100));
-  const r = await db(client).query("SELECT id,tenant_id,instance_id,billing_provider,provider_checkout_id FROM company_os_bundle_subscriptions WHERE subscription_state='checkout_pending' AND provider_checkout_id IS NOT NULL AND created_at <= now()-interval '15 minutes' AND ($1::uuid IS NULL OR tenant_id=$1::uuid) AND ($2::uuid IS NULL OR instance_id=$2::uuid) ORDER BY updated_at ASC,id ASC LIMIT $3", [filter.tenantId ?? null, filter.instanceId ?? null, limit]);
+  const r = await db(client).query("SELECT id,tenant_id,instance_id,billing_provider,provider_checkout_id FROM company_os_bundle_subscriptions WHERE subscription_state='checkout_pending' AND provider_checkout_id IS NOT NULL AND provider_checkout_id<>'' AND created_at <= now()-interval '15 minutes' AND ($1::uuid IS NULL OR tenant_id=$1::uuid) AND ($2::uuid IS NULL OR instance_id=$2::uuid) ORDER BY updated_at ASC,id ASC LIMIT $3", [filter.tenantId ?? null, filter.instanceId ?? null, limit]);
   return r.rows.map((row) => ({ id: row.id as string, tenantId: row.tenant_id as string, instanceId: row.instance_id as string, provider: row.billing_provider as string, providerCheckoutId: row.provider_checkout_id as string }));
 }
 
