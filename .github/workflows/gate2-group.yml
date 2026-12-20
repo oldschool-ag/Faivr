@@ -1,0 +1,25 @@
+name: Gate2 queue verification
+on:
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  checks: read
+jobs:
+  gate2-group:
+    name: Gate2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - run: python3 .github/scripts/autopilot.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          QUICK_CHECKS: ${{ vars.GATE2_QUICK_CHECKS }}
+          FULL_CHECK: ${{ vars.GATE2_FULL_CHECK }}
