@@ -143,7 +143,14 @@ export async function recordReleaseReport(db, input) {
       "INSERT INTO company_os_release_problems(tenant_id,instance_id,tag,reported_at) VALUES($1,$2,$3,$4) ON CONFLICT (tenant_id,instance_id,tag) DO UPDATE SET reported_at=EXCLUDED.reported_at",
       [input.tenantId, input.instanceId, input.problem, input.now],
     );
-  if (!input.running) return;
+  if (!input.running) {
+    // A problem alone ends only the affected run. A retry must earn a new full day.
+    if (input.problem) await db.query(
+      "UPDATE company_os_release_runs SET ended_at=$4 WHERE tenant_id=$1 AND instance_id=$2 AND tag=$3 AND ended_at IS NULL",
+      [input.tenantId, input.instanceId, input.problem, input.now],
+    );
+    return;
+  }
   const open = await db.query("SELECT id,tag,last_seen_at FROM company_os_release_runs WHERE tenant_id=$1 AND instance_id=$2 AND ended_at IS NULL", [input.tenantId, input.instanceId]);
   const run = open.rows[0];
   if (run && run.tag === input.running) {
@@ -198,7 +205,7 @@ export async function promoteNormalRing(db, input) {
   if (candidateAt === null) return state;
   if (state.tag) {
     const currentAt = await input.publishedAt(state.tag);
-    if (currentAt !== null && candidateAt <= currentAt) return state;
+    if (currentAt === null || candidateAt <= currentAt) return state;
   }
   // Codex P1: a problem report may have landed while the store asked GitHub. Take the test box's lock
   // (the one recordReleaseReport takes), held to the caller's commit, and ask again under it.

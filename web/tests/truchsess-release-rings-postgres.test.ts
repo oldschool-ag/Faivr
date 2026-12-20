@@ -40,8 +40,8 @@ describe.skipIf(!url)("UR1 update rings on Postgres", () => {
     const migrations = await readMigrations(path.resolve(path.dirname(new URL(import.meta.url).pathname), "../sql/migrations"));
     const ur1 = migrations.findIndex(item => item.filename === "20261203_ur1_release_rings.sql");
     expect(ur1).toBeGreaterThan(0);
-    // a store whose boxes were pinned by set-stable before UR1
-    await applyStoreMigrations({ client: admin, migrations: migrations.slice(0, ur1), log: () => {} });
+    // Model current main, including migrations dated after UR1, with a stable pin.
+    await applyStoreMigrations({ client: admin, migrations: migrations.filter((_, index) => index !== ur1), log: () => {} });
     await admin.query("INSERT INTO company_os_release_channels(channel,pinned_tag) VALUES('stable',$1) ON CONFLICT(channel) DO UPDATE SET pinned_tag=EXCLUDED.pinned_tag", [PINNED]);
     const applied: string[] = [];
     await applyStoreMigrations({ client: admin, migrations, log: line => applied.push(line) });

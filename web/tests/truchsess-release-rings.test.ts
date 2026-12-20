@@ -136,6 +136,17 @@ describe("UR1 update rings: the store decides which release each box gets", () =
     expect((await ask(client, at(56))).tag).toBe(NEWEST);
   });
 
+  it("starts a fresh 24 hours after a problem-only report for the running release", async () => {
+    await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
+    await runs(box2, T0);
+    await ask(box2, at(20), `&problem=${NEWEST}`);
+    await runs(box2, at(21));
+    await runs(box2, at(44));
+    expect((await ask(client, at(44))).tag).toBe(TESTED);
+    await runs(box2, at(45));
+    expect((await ask(client, at(45))).tag).toBe(NEWEST);
+  });
+
   it("never promotes a release box 2 reports a problem with while the store asks GitHub for its date (Codex P1)", async () => {
     await releaseNow(holder.pool, { tag: TESTED, administrator: ADMIN, unreported: true, now: T0 });
     await runs(box2, T0);
@@ -209,6 +220,21 @@ describe("UR1 update rings: the store decides which release each box gets", () =
     await ask(box2, T0, `&running=${TESTED}`);
     await ask(box2, at(25), `&running=${TESTED}`);
     expect((await ask(client, at(26))).tag).toBe(NEWEST);
+    expect((await audit()).map(row => row.action)).not.toContain("promoted");
+  });
+
+  it.each(["missing tag", "missing date"])("keeps the current ring when its publication time is unknown (%s)", async scenario => {
+    await releaseNow(holder.pool, { tag: NEWEST, administrator: ADMIN, unreported: true, now: T0 });
+    await ask(box2, T0, `&running=${TESTED}`);
+    await ask(box2, at(25), `&running=${TESTED}`);
+    resetTruchsessReleaseCacheForTests();
+    const releases = [{ tag: TESTED, publishedAt: "2026-11-28T10:00:00Z" }];
+    if (scenario === "missing date") releases.push({ tag: NEWEST, publishedAt: "" });
+    vi.stubGlobal("fetch", github(releases));
+
+    if (scenario === "missing tag") await expect(ask(client, at(26))).rejects.toMatchObject({ status: 404 });
+    else expect((await ask(client, at(26))).tag).toBe(NEWEST);
+    expect((await holder.pool.query("SELECT tag FROM company_os_release_ring_state WHERE ring='normal'")).rows).toEqual([{ tag: NEWEST }]);
     expect((await audit()).map(row => row.action)).not.toContain("promoted");
   });
 
