@@ -286,25 +286,40 @@ existing submission. A conflicting tuple MUST return an immutable-version confli
 
 | Object | States | Required effect |
 | --- | --- | --- |
-| Publisher | `pending`, `verified`, `suspended`, `revoked` | Only `verified` may submit/publish. Suspension blocks new submissions/publications; revocation also revokes or quarantines affected keys/packages by explicit policy. |
-| Signing key | `pending`, `active`, `retiring`, `revoked` | Only `active` signs new submissions. `retiring` verifies existing versions during overlap. `revoked` blocks new download/install/update and carries effective time/reason. |
+| Publisher | `pending`, `verified`, `suspended`, `revoked` | Only `verified` may submit/publish. Suspension blocks new submissions and publication. Revocation MUST block all affected keys and packages under the rules below. |
+| Signing key | `pending`, `active`, `retiring`, `revoked` | Only `active` signs new submissions. `retiring` verifies existing versions during overlap. `revoked` requires an effective time and reason and disables affected packages as specified below. |
 | Submission | `uploaded`, `validating`, `review_required`, `approved`, `rejected`, `cancelled` | No catalog visibility until an approved submission is separately published. |
-| Package version | `staged`, `published`, `withdrawn`, `quarantined`, `revoked` | `withdrawn` blocks new acquisition; `quarantined` blocks download/install/update pending investigation; `revoked` is terminal and must include reason/severity. |
+| Package version | `staged`, `published`, `withdrawn`, `quarantined`, `revoked` | `withdrawn` blocks new acquisition; `quarantined` requires immediate containment pending investigation. `revoked` is terminal and requires a reason and severity. Both states block distribution and execution. |
 | Company binding | `active`, `suspended`, `ended` | Controls tenant entitlement, not package signature validity. |
 
 Before an external package can be installed, updated, started or resumed, the box
 MUST verify a fresh Store-signed trust document covering the publisher, signing key
-and package version. The document MUST include a monotonic revision, issue and expiry
+and exact package version and digest. The document MUST include a monotonic revision, issue and expiry
 times, the service key ID, the relevant trust states and safe reason codes. The box
 MUST persist the highest accepted revision and its digest across restarts and restores.
 It MUST reject older revisions, conflicting documents at the same revision, invalid
 signatures and documents outside their validity period or maximum permitted age.
 
-On critical revocation of a package or its signing key or publisher, the box MUST
-immediately block new runs of every affected installed copy, stop active runs, disable
-its runtime binding and revoke its tool and knowledge grants. This includes queued
-and scheduled work. The box MUST preserve tenant data read-only. A restart, restore
-or network outage MUST NOT clear a known critical revocation.
+**Mandatory containment.** Quarantine and revocation (including critical revocation)
+MUST apply the same immediate restrictions, whether imposed directly or inherited
+from a publisher or signing key. The Store MUST block downloads and distribution.
+As soon as the box learns of either state it MUST block installation, updates and
+new runs of every affected copy, stop active runs, cancel queued and scheduled work,
+disable runtime bindings and revoke all tool and knowledge grants. It MUST preserve
+tenant data read-only. Restart, restore, expiry and loss of connectivity MUST NOT
+clear containment. These restrictions take precedence over withdrawal and cached
+permissions.
+
+**Release from quarantine.** Only an authorized Store security reviewer independent
+of the publisher MAY lift quarantine after investigation. The Store MUST first record
+the reviewer, time, reason, evidence, exact package version and digest, and the old
+and new trust revisions in a tamper-evident audit log. The box MUST keep containment
+in force until a newer, verified Store-signed trust document explicitly lifts the
+quarantine for that digest and all publisher, key and package restrictions are clear.
+Omission, timeout and an ordinary catalog update MUST NOT lift quarantine. The box
+MUST recheck entitlement and require fresh authorization for grants before execution.
+It MUST NOT resume cancelled work or reinstate grants automatically. This process
+cannot override revocation.
 
 The box MUST enforce these restrictions locally, including while offline. It MAY use
 cached trust only while it remains verifiably fresh. If trust is missing, invalid,
@@ -516,6 +531,9 @@ verified:
   installed package, including critical revocation during a run, loss of tool and
   knowledge access, queued work, offline expiry, invalid or missing trust, replay
   after restart or restore, and refusal of incompatible clients and downgrades.
+  Test direct and inherited quarantine with the same containment checks. Prove
+  that only an audited release with a newer signed revision can lift quarantine,
+  that grants remain disabled until reauthorized and that revocation stays terminal.
   Verify that tenant data remains available read-only to authorized users;
 - stable publisher error contract and tenant-safe audit/logging;
 - compatibility tests for existing Old School packages and legacy boxes;
