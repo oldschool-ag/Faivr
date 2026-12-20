@@ -37,11 +37,14 @@ def tier(repo, n, head, base):
         name = row["name"]
         if name in ("Gate2", "gate2-group", "verdict-label", "reconcile"):
             continue
-        if name in checks or row["head_sha"] != head:
+        if row["head_sha"] != head:
             return None
         if name != CHECK and row["conclusion"] not in ("success", "skipped", "neutral"):
             return None
-        checks[name] = row
+        if name in checks and name in (CHECK, "risk-policy"):
+            return None
+        if name not in checks or row["id"] > checks[name]["id"]:
+            checks[name] = row
 
     def green(name):
         c = checks.get(name)
@@ -118,7 +121,7 @@ def evaluate(repo, n, group=None):
     reviewer = CODEX if claude_built else CLAUDE
     pair = f"head {head} base {base}"
     phase = tier(repo, n, head, base)
-    if not phase:
+    if not phase or pr["base"]["sha"] != base:
         return False
     decision, source = verdict(comments, head, base)
     if decision == "hold" or (phase == "quick" and "full-ci" in tags):
@@ -130,6 +133,7 @@ def evaluate(repo, n, group=None):
             any(fresh[k] != pr[k] for k in ("body", "labels", "title", "draft", "state", "changed_files"))):
         return False
     if (phase == "full" and clearance and decision == "ship" and "ship" in tags
+
             and authentic(source, reviewer) and source["user"]["id"] != pr["user"]["id"]):
         return True
     if group or "HANDOFF_TOKEN" not in os.environ or not os.environ["HANDOFF_TOKEN"]:
@@ -144,7 +148,7 @@ def evaluate(repo, n, group=None):
                           and x["created_at"] >= min(c["created_at"] for c in comments if authentic(c, CLAUDE) and "GATE2 PASS " + pair in c["body"])
                           for x in pages(f"{root}/issues/{n}/events"))):
             api(f"{root}/issues/{n}/labels", {"labels": ["full-ci"]}, token=os.environ["HANDOFF_TOKEN"])
-    elif "status:review" in tags and not passed(comments, pair):
+    elif "status:review" in tags:
         request(repo, n, comments, pair, "review", "claude")
     return False
 
