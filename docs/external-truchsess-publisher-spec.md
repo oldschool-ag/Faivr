@@ -292,13 +292,27 @@ existing submission. A conflicting tuple MUST return an immutable-version confli
 | Package version | `staged`, `published`, `withdrawn`, `quarantined`, `revoked` | `withdrawn` blocks new acquisition; `quarantined` blocks download/install/update pending investigation; `revoked` is terminal and must include reason/severity. |
 | Company binding | `active`, `suspended`, `ended` | Controls tenant entitlement, not package signature validity. |
 
-Boxes SHOULD receive a Store-signed trust document with monotonic revision, generated and
-expiry times, publisher/key/package states, reason codes safe to display, and the service
-key ID. A box MUST reject stale, expired, invalidly signed, or rollback trust documents.
-Critical revocation policy SHOULD block new runs and disable the affected runtime binding
-while preserving tenant data read-only; non-critical withdrawal SHOULD block new installs
-but not silently stop an existing agent. Exact fail-closed behavior requires a separate
-Truchsess runtime design and release.
+Before an external package can be installed, updated, started or resumed, the box
+MUST verify a fresh Store-signed trust document covering the publisher, signing key
+and package version. The document MUST include a monotonic revision, issue and expiry
+times, the service key ID, the relevant trust states and safe reason codes. The box
+MUST persist the highest accepted revision and its digest across restarts and restores.
+It MUST reject older revisions, conflicting documents at the same revision, invalid
+signatures and documents outside their validity period or maximum permitted age.
+
+On critical revocation of a package or its signing key or publisher, the box MUST
+immediately block new runs of every affected installed copy, stop active runs, disable
+its runtime binding and revoke its tool and knowledge grants. This includes queued
+and scheduled work. The box MUST preserve tenant data read-only. A restart, restore
+or network outage MUST NOT clear a known critical revocation.
+
+The box MUST enforce these restrictions locally, including while offline. It MAY use
+cached trust only while it remains verifiably fresh. If trust is missing, invalid,
+expired, stale or incomplete, or the box cannot verify time or revision continuity,
+it MUST block installation and updates and apply the same runtime restrictions until
+fresh verified trust permits execution. The box MUST enforce expiry during active runs.
+A revoked package version remains terminal. Ordinary withdrawal alone blocks new
+acquisition and does not silently stop an installed agent.
 
 ### 8.3 Error contract
 
@@ -464,7 +478,10 @@ phases, each independently deployable and reversible before publication:
    still requiring the existing importer and operator publication gate. No external
    package appears in production catalog.
 3. **Trust distribution:** add Store-signed, rollback-resistant trust metadata and box
-   capability negotiation. Legacy boxes receive only states they already understand.
+   capability negotiation. The Store MUST withhold external packages from any box
+   that cannot enforce Section 8.2. A downgrade to an incompatible runtime MUST
+   be blocked while external packages are installed or leave them disabled with
+   no access to tools or knowledge.
 4. **Limited pilot:** allow an explicit set of companies/tenants and one reviewed external
    publisher. Keep packages private and appliance-only.
 5. **SDK:** release only after the server contracts stabilize; pin SDK compatibility to
@@ -473,7 +490,8 @@ phases, each independently deployable and reversible before publication:
 Compatibility rules:
 
 - Existing `faivr-portable-agent-bundle.v1` packages, digests, signatures, model IDs,
-  subscriptions, installations, and receipts remain valid.
+  subscriptions, installations, and receipts survive migration. Existing installations
+  remain subject to the runtime restrictions in Section 8.2.
 - Existing publisher keys remain valid until an explicit lifecycle event; migration MUST
   NOT rewrite or re-sign historical packages.
 - New catalog/trust fields must be additive and optional for legacy clients, or served only
@@ -494,7 +512,11 @@ verified:
 - privacy-reviewed company-reference derivation, rotation, and tenant binding;
 - isolated staged submission, current bundle validation, review, approval, and immutable
   publication;
-- Store-signed trust/revocation distribution and defined box enforcement;
+- before any pilot, define and test a maximum trust age. Prove Section 8.2 on an
+  installed package, including critical revocation during a run, loss of tool and
+  knowledge access, queued work, offline expiry, invalid or missing trust, replay
+  after restart or restore, and refusal of incompatible clients and downgrades.
+  Verify that tenant data remains available read-only to authorized users;
 - stable publisher error contract and tenant-safe audit/logging;
 - compatibility tests for existing Old School packages and legacy boxes;
 - threat model, incident/revocation drill, independent security review, migration/rollback
