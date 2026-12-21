@@ -1,39 +1,28 @@
 version: 2
+# Routine majors go in the quarterly report. Security updates stay separate.
+multi-ecosystem-groups:
+  monthly:
+    schedule:
+      interval: "monthly"
+    update-types: ["minor", "patch"]
+    open-pull-requests-limit: 2
+
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
-    schedule:
-      interval: "monthly"
-    open-pull-requests-limit: 2
+    patterns: ["*"]
+    multi-ecosystem-group: "monthly"
     labels:
       - "dependencies"
       - "github_actions"
-    # Security updates are ungrouped. Version majors are also
-    # ungrouped (one dependency per PR) and labelled by the companion workflow.
-    groups:
-      minor-and-patch:
-        applies-to: "version-updates"
-        update-types:
-          - "minor"
-          - "patch"
 
   - package-ecosystem: "npm"
     directory: "/web"
-    schedule:
-      interval: "monthly"
-    open-pull-requests-limit: 2
+    patterns: ["*"]
+    multi-ecosystem-group: "monthly"
     labels:
       - "dependencies"
       - "javascript"
-    # Eligible security updates are ungrouped; ignored versions below are excluded.
-    # Version majors are ungrouped (one dependency per PR) and labelled by the
-    # companion workflow.
-    groups:
-      minor-and-patch:
-        applies-to: "version-updates"
-        update-types:
-          - "minor"
-          - "patch"
     ignore:
       # eslint-config-next 16.4.6 uses eslint-plugin-react 7.37.5,
       # eslint-plugin-import 2.32.0 and eslint-plugin-jsx-a11y 6.10.2.
@@ -64,10 +53,5 @@ updates:
 
   - package-ecosystem: "gitsubmodule"
     directory: "/"
-    schedule:
-      interval: "monthly"
-    open-pull-requests-limit: 2
-    groups:
-      minor-and-patch:
-        applies-to: "version-updates"
-        update-types: ["minor", "patch"]
+    patterns: ["*"]
+    multi-ecosystem-group: "monthly"
