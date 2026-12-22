@@ -1,31 +1,46 @@
 name: label Dependabot major updates
 
+# A pull_request run from Dependabot has a read-only token. Run this
+# metadata-only job from the default branch without checking out PR code.
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: ["web ci"]
+    types: [completed]
 
 permissions:
   contents: read
-  issues: write
   pull-requests: write
 
 jobs:
   label-major:
-    if: github.actor == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Read Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Label major update
-        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
+      - name: Label verified major updates on the current PR head
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          gh label create major --color B60205 --description "Major dependency update" --force
-          gh pr edit "$PR_URL" --add-label major
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          commit=$(gh api "$repo/commits/$HEAD_SHA")
+          if ! jq -e '
+            .author.login == "dependabot[bot]" and .commit.verification.verified and
+            (.commit.message | split("\n") | any(. == "  update-type: version-update:semver-major"))
+          ' <<< "$commit" >/dev/null; then
+            exit 0
+          fi
+
+          prs=$(gh api "$repo/commits/$HEAD_SHA/pulls")
+          number=$(jq -r --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+            map(select(.state == "open" and .user.login == "dependabot[bot]" and
+              .head.repo.full_name == $repo and .head.sha == $sha))
+            | if length == 1 then .[0].number else empty end
+          ' <<< "$prs")
+          if [[ -n "$number" ]]; then
+            gh api "$repo/issues/$number/labels" -f 'labels[]=major'
+          fi
