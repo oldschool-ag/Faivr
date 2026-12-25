@@ -1,0 +1,45 @@
+name: Gate2 handoffs
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+  issue_comment:
+    types: [created, edited, deleted]
+permissions: {}
+concurrency:
+  group: gate2-handoff
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      (vars.GATE2_HANDOFF == 'true' || vars.GATE2_QUEUE == 'true') &&
+      (github.event_name != 'issue_comment' || github.event.issue.pull_request)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: write
+      issues: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Obtain repository-scoped handoff token
+        if: vars.GATE2_HANDOFF == 'true'
+        id: handoff
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.FULL_CI_LABEL_APP_ID }}
+          private-key: ${{ secrets.FULL_CI_LABEL_APP_KEY }}
+          permission-issues: write
+      - run: python3 .github/scripts/autopilot.py
+        env:
+          HANDOFF_TOKEN: ${{ steps.handoff.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          QUICK_CHECKS: ${{ vars.GATE2_QUICK_CHECKS }}
+          FULL_CHECK: ${{ vars.GATE2_FULL_CHECK }}
+          QUEUE: ${{ vars.GATE2_QUEUE }}
