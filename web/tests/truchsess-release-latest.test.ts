@@ -208,8 +208,10 @@ describe("latest Truchsess release", () => {
     "pinned_tag=NULL", "pinned_tag=''", "pinned_tag='truchsess-iso-other'", "approved_tag=NULL",
     "approved_commit=''", "manifest_digest=NULL", "approval_ref=''",
   ].map(change => "UPDATE company_os_release_channels SET " + change)])("holds before GitHub on %s", async sql => {
+    const log = vi.spyOn(console, "info");
     await holder.pool.query(sql);
     expect((await offer()).status).toBe(503);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("status=503 reason=release_approval_missing"));
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -225,9 +227,12 @@ describe("latest Truchsess release", () => {
       if (change === "revoked") await holder.pool.query("UPDATE company_os_release_channels SET approval_ref=NULL");
       return Response.json(release);
     });
+    const log = vi.spyOn(console, "info");
     if (change === "commit") fetchMock.mockResolvedValueOnce(Response.json({ object: { type: "commit", sha: "1".repeat(40) } }));
     const response = await offer();
     expect(response.status).toBe(503);
+    const reason = change === "revoked" ? "release_approval_missing" : ["manifest", "duplicate", "missing"].includes(change) ? "release_manifest_mismatch" : "release_approval_mismatch";
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("status=503 reason=" + reason));
     expect(await body(response)).toEqual({ error: "release_service_unavailable" });
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/releases?"))).toBe(false);
   });

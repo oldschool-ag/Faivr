@@ -23,7 +23,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(release, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const status = error instanceof ReleaseLookupError ? error.status : 502;
-    console.info(`[company-os-release] box=${auth.principal.instanceId} tag=none result=failed status=${status}`);
+    const reason = error instanceof ReleaseLookupError && /^release_(approval_(missing|changed|mismatch)|manifest_mismatch)$/.test(error.message)
+      ? error.message : "release_unavailable";
+    console.info(`[company-os-release] box=${auth.principal.instanceId} tag=none result=failed status=${status} reason=${reason}`);
     return NextResponse.json({ error: status === 503 ? "release_service_unavailable" : "release_unavailable" }, { status, headers: { "Cache-Control": "no-store" } });
   }
 }
