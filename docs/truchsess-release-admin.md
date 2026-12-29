@@ -24,18 +24,30 @@ printed. The runner verifies it targets the same Neon host, port, and database p
 is an optional documented override for a separately scoped direct URL and is held to
 the same deployment-database check.
 
-## Hold back or resume stable updates
+## Approve or stop stable offers
 
-From the repository root in the configured Store-admin environment:
+Stable covers every enrolled box. Missing approval stops offers, including for
+existing tag-only pins. There is no automatic promotion. Test candidates offline.
+Before rollout, keep the old store pinned to an approved build until every old
+instance is drained. Do not clear a pin on the old store or roll back to it
+without first restoring and verifying an approved pin. Old code selects newest
+when unpinned. Keep clients offline if this cannot be verified.
+
+Ben records the exact tag, full commit and SHA-256 of the signed
+`.release.json` file on oldschool-ag/truchsess#860 after testing. The trusted
+operator must verify the original BvL13 comment and all three values. The
+command records the URL for audit. It cannot authenticate a GitHub comment.
+Use the configured store-admin environment at the repository root.
 
 ```sh
-node web/scripts/store-release-admin.mjs set-stable truchsess-iso-20261011-8f10bc7
-node web/scripts/store-release-admin.mjs clear
+node web/scripts/store-release-admin.mjs set-stable "$TAG" "$COMMIT" "sha256:$MANIFEST_SHA256" "$COMMENT_URL"
 ```
 
-Replace the example tag with the reviewed release you want boxes to receive.
-`set-stable` pins enrolled boxes to that exact release tag. `clear` returns stable
-to the newest published `truchsess-iso-*` release.
+Use lowercase hex. Check the returned row and confirm the same offer on an
+enrolled test box. A missing or changed artifact blocks offers. To revoke,
+run `node web/scripts/store-release-admin.mjs clear` on REL1. Editing a GitHub
+comment alone does not revoke. Previously issued URLs may remain valid until
+expiry. Keep alternate update sources off client boxes.
 
 ## GitHub release integrity and download links
 
@@ -50,7 +62,7 @@ GitHub normally returns download links lasting about 60 minutes for large assets
 The Store accepts links with valid `jwt` and `se` expiry values whose earlier expiry
 is still in the future and at most 70 minutes away. It reports that actual expiry,
 without extending it or rewriting signed URLs. Expired, unverifiable, or longer-lived
-links make the release unavailable. Metadata stays cached for five minutes; each
+links make the release unavailable. Metadata is fetched on every check. Each
 request fetches fresh download links and the response remains `private, no-store`.
 
 The response includes the closure, its signature, the release manifest and its

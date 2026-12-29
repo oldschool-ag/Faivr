@@ -1,12 +1,8 @@
 type GithubAsset = { id: number; name: string; size: number; url: string; digest?: string | null };
 type GithubRelease = { tag_name: string; target_commitish: string; published_at: string | null; body: string | null; draft: boolean; prerelease: boolean; assets: GithubAsset[] };
-type CachedRelease = GithubRelease;
 
 const repository = "oldschool-ag/truchsess";
-const tagPrefix = "truchsess-iso-";
-const cacheTtlMs = 5 * 60 * 1000;
 const downloadLifetimeSeconds = 70 * 60;
-const cache = new Map<string, { expiresAt: number; release: CachedRelease }>();
 
 export class ReleaseLookupError extends Error {
   constructor(public readonly status: number, message: string) { super(message); }
@@ -30,41 +26,27 @@ function isUpdateAsset(asset: GithubAsset) {
   return !isChecksumAsset(asset) && !/\.iso(?:\.|$)/i.test(asset.name);
 }
 
-function releaseIsEligible(release: GithubRelease) {
-  return !release.draft && release.tag_name.startsWith(tagPrefix);
-}
-
 async function githubJson<T>(url: string): Promise<T> {
   const response = await fetch(url, { headers: githubHeaders(), cache: "no-store" });
   if (!response.ok) throw new ReleaseLookupError(response.status === 404 ? 404 : 502, "release_lookup_failed");
   return response.json() as Promise<T>;
 }
 
-async function newestPublishedRelease() {
-  const releases: GithubRelease[] = [];
-  for (let page = 1; page <= 20; page += 1) {
-    const batch = await githubJson<GithubRelease[]>(`https://api.github.com/repos/${repository}/releases?per_page=100&page=${page}`);
-    releases.push(...batch);
-    if (batch.length < 100) break;
-  }
-  return releases.filter(releaseIsEligible).sort((left, right) => Date.parse(right.published_at ?? "") - Date.parse(left.published_at ?? ""))[0];
-}
+type Approval = { pinned_tag: string; approved_tag: string; approved_commit: string; manifest_digest: string; approval_ref: string };
+type Store = { query: (sql: string) => Promise<{ rows: Approval[] }> };
 
-export async function stableTag(pool: { query: (sql: string, values?: unknown[]) => Promise<{ rows: Array<{ pinned_tag: string | null }> }> }) {
-  const result = await pool.query("SELECT pinned_tag FROM company_os_release_channels WHERE channel='stable'");
-  return result.rows[0]?.pinned_tag ?? null;
-}
-
-async function releaseForTag(tag: string | null): Promise<CachedRelease> {
-  const cacheKey = tag ?? "newest";
-  const existing = cache.get(cacheKey);
-  if (existing && existing.expiresAt > Date.now()) return existing.release;
-  const release = tag
-    ? await githubJson<GithubRelease>(`https://api.github.com/repos/${repository}/releases/tags/${encodeURIComponent(tag)}`)
-    : await newestPublishedRelease();
-  if (!release || !releaseIsEligible(release)) throw new ReleaseLookupError(404, "release_not_found");
-  cache.set(cacheKey, { expiresAt: Date.now() + cacheTtlMs, release });
-  return release;
+async function approvedRelease(pool: Store) {
+  const { rows } = await pool.query(
+    "SELECT pinned_tag, approved_tag, approved_commit, manifest_digest, approval_ref FROM company_os_release_channels WHERE channel='stable'",
+  );
+  const row = rows[0];
+  if (rows.length !== 1 || !row || row.pinned_tag !== row.approved_tag ||
+      !/^truchsess-iso-[A-Za-z0-9._-]+$/.test(row.approved_tag) ||
+      !/^[0-9a-f]{40}$/.test(row.approved_commit) ||
+      !/^sha256:[0-9a-f]{64}$/.test(row.manifest_digest) ||
+      !/^https:\/\/github\.com\/oldschool-ag\/truchsess\/issues\/860#issuecomment-[1-9][0-9]*$/.test(row.approval_ref))
+    throw new ReleaseLookupError(503, "release_approval_missing");
+  return { tag: row.approved_tag, commit: row.approved_commit, manifestDigest: row.manifest_digest, reference: row.approval_ref };
 }
 
 async function immutableCommitForTag(tag: string) {
@@ -120,12 +102,17 @@ async function checksums(release: GithubRelease) {
   return maps.flat();
 }
 
-export async function latestTruchsessRelease(pool: Parameters<typeof stableTag>[0]) {
-  const pinnedTag = await stableTag(pool);
-  const release = await releaseForTag(pinnedTag);
+export async function latestTruchsessRelease(pool: Store) {
+  const approval = await approvedRelease(pool);
+  const release = await githubJson<GithubRelease>(`https://api.github.com/repos/${repository}/releases/tags/${encodeURIComponent(approval.tag)}`);
+  if (release.draft !== false || !release.published_at || release.tag_name !== approval.tag ||
+      await immutableCommitForTag(approval.tag) !== approval.commit)
+    throw new ReleaseLookupError(503, "release_approval_mismatch");
   const updateAssets = release.assets.filter(isUpdateAsset);
-  if (!pinnedTag && !updateAssets.some(asset => asset.name.endsWith(".release.json")))
-    console.error(`Truchsess release ${release.tag_name} has no .release.json update asset after filtering`);
+  const manifests = updateAssets.filter(asset => asset.name.endsWith(".release.json"));
+  if (manifests.length !== 1 || manifests[0].digest?.toLowerCase() !== approval.manifestDigest ||
+      !updateAssets.some(asset => asset.name === manifests[0].name + ".sig"))
+    throw new ReleaseLookupError(503, "release_manifest_mismatch");
   const checksumEntries = await checksums(release);
   const assets = await Promise.all(updateAssets.map(async (asset) => {
     if (typeof asset.digest !== "string" || !/^sha256:[a-fA-F0-9]{64}$/.test(asset.digest))
@@ -136,16 +123,19 @@ export async function latestTruchsessRelease(pool: Parameters<typeof stableTag>[
     const downloadUrl = await redirectUrl(asset);
     return { name: asset.name, size: asset.size, sha256, downloadUrl, downloadUrlExpiresAt: signedUrlExpiry(downloadUrl) };
   }));
-  if (!assets.length) throw new ReleaseLookupError(502, "release_assets_missing");
+  // Preparing signed links takes time. A revoked or replaced approval invalidates the whole response.
+  const current = await approvedRelease(pool);
+  if (current.tag !== approval.tag || current.commit !== approval.commit ||
+      current.manifestDigest !== approval.manifestDigest || current.reference !== approval.reference)
+    throw new ReleaseLookupError(503, "release_approval_changed");
   return {
     channel: "stable",
     tag: release.tag_name,
-    version: await immutableCommitForTag(release.tag_name),
+    version: approval.commit,
+    approval: { tag: approval.tag, commit: approval.commit, manifestDigest: approval.manifestDigest },
     publishedAt: release.published_at,
     releaseNotes: (release.body ?? "").slice(0, 1000),
     totalDownloadBytes: assets.reduce((total, asset) => total + asset.size, 0),
     assets,
   };
 }
-
-export function resetTruchsessReleaseCacheForTests() { cache.clear(); }
