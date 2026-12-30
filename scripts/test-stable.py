@@ -12,16 +12,20 @@ checker = runpy.run_path(str(Path(__file__).with_name("check-stable.py")))
 
 class Approval(unittest.TestCase):
     def test_scope(self):
-        path = checker["FILE"].encode() + b"\0"
-        with patch.object(subprocess, "check_output", return_value=path + b"other\0"):
-            with self.assertRaisesRegex(ValueError, "only file"):
-                checker["check"]("base", "head")
-        for mode in (b"", b"120000 blob "):
-            with patch.object(subprocess, "check_output", side_effect=[path, mode]):
-                with self.assertRaisesRegex(ValueError, "regular"):
-                    checker["check"]("base", "head")
-        with patch.object(subprocess, "check_output", side_effect=[path, b"100644 blob ", b"{}\n"]):
-            checker["check"]("base", "head")
+        path = checker["FILE"]
+        change = dict(filename=path, status="modified")
+        entry = dict(path=path, mode="100644", size=3, sha="blob")
+
+        def check(*answers):
+            return checker["check"]("base", "head", lambda _, it=iter(answers): next(it))
+
+        with self.assertRaisesRegex(ValueError, "only file"):
+            check(dict(files=[change, dict(filename="other")]))
+        with self.assertRaises(ValueError):
+            check(dict(files=[dict(filename="other", previous_filename=path, status="renamed")]))
+        with self.assertRaises(ValueError):
+            check(dict(files=[change]), dict(truncated=False, tree=[dict(entry, mode="120000")]))
+        self.assertEqual(check(dict(files=[change]), dict(truncated=False, tree=[entry]), dict(content="e30K")), {})
 
     def test_signed_release(self):
         with tempfile.TemporaryDirectory() as tmp:

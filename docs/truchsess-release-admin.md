@@ -3,62 +3,36 @@
 The Store reads release metadata for enrolled Truchsess boxes from the private
 `oldschool-ag/truchsess` repository. It never stores or streams the release bytes.
 
-## GitHub token and Vercel configuration
-
-In GitHub, open **Settings → Developer settings → Personal access tokens → Fine-grained
-tokens → Generate new token**. Set the resource owner to **oldschool-ag**, select
-**Only select repositories** and choose **truchsess** only. Under repository
-permissions, set **Contents** to **Read-only**. Do not grant any other permission.
-
-Copy the token directly into Vercel as the production and preview environment
-variable named `TRUCHSESS_RELEASES_TOKEN`. Do not put it in Git, a shell command,
-or a build log.
+The Vercel production deployment needs `TRUCHSESS_RELEASES_TOKEN` scoped to
+read-only Contents for oldschool-ag/truchsess. Never expose it to PR code.
 
 ## Approve one release in GitHub
 
-Ben needs only GitHub. No database action or terminal is needed. The existing
-Vercel migration runner is unchanged. This feature adds no migration and ignores
-the legacy pin. Do not use the previous pin instructions.
-
-1. Before the first deployment, isolate client updates. An empty file (`{}`)
-   stops stable offers with HTTP 503. A legacy pin proves neither who approved
-   the release nor which bytes it named. An unpinned legacy store selects the
-   newest build. All enrolled boxes share stable. Older updaters with GitHub
-   credentials can bypass store errors until Truchsess #929. Do not deliver
-   a client box on that basis.
-2. After the required testing under Truchsess §8, open the prepared approval PR.
-   In **Files changed**, check that only `web/truchsess-stable.json` changed.
-   Match `tag`, `commit` (40 lowercase hex digits) and `manifestDigest`
-   (`sha256:` plus 64 lowercase hex digits) against the tested signed manifest.
-3. Check **stable-approval** and web CI on this exact revision. Stop on missing
-   or failing checks. Only Ben (BvL13) merges. Wait for the main deployment
-   to be Ready in Vercel. Confirm the offered version on an enrolled test box.
-   Preview deployments refuse offers. A failed deployment leaves the old offer.
-4. To go back, use **Revert** on the approval PR. Review its one-file diff and
-   checks again before merging. Reverting the first approval restores `{}`.
-   For an urgent stop isolate clients while the deployment changes. Old instances
-   and issued links can outlive the merge. A revert cannot undo an installation.
-   Never roll back the app to a build with a different or uncontrolled offer.
+1. Isolate clients first. All boxes share stable. The empty record (`{}`) stops offers with HTTP 503.
+   Legacy pins cannot prove approval and no pin selects newest. Older updaters can bypass errors
+   via GitHub until Truchsess #929. Keep them isolated. No database action is needed.
+2. After Truchsess §8 testing, open the prepared PR. In **Files changed** expect only
+   `web/truchsess-stable.json`. Match `tag`, `commit` (40 lowercase hex digits) and
+   `manifestDigest` (`sha256:` plus 64 lowercase hex digits) to the tested signed manifest.
+3. Only Ben (BvL13) merges after **stable-approval** and web CI pass on that revision.
+   Wait for Vercel Production to show Ready. Confirm the version on an enrolled test box.
+   Preview refuses offers. A failed deployment leaves the old offer.
+4. Use **Revert** on the approval PR and repeat the checks. The first revert restores `{}`.
+   Isolate clients during emergencies. Old instances and links can outlive a merge.
+   Reverting cannot undo installation. Rolling back the app can restore uncontrolled offers.
 
 ## Prerequisites for maintainers
 
-Before relying on this, require the approval check and restrict merges and
-bypasses to Ben. Protect the verifier, workflow, runtime and release public key.
-A green job alone cannot identify a future merger. Give the isolated GitHub
-Actions verifier read-only Contents access to private oldschool-ag/truchsess via
-`TRUCHSESS_RELEASES_TOKEN`. Vercel variables do not supply Actions credentials.
-The base-only workflow starts after this bootstrap lands. Confirm the
-stable-approval status points at the trusted run for that exact PR head.
-Protect credential access from arbitrary workflows before provisioning it.
-Require branches to be up to date and verify access before the first approval.
-Missing access blocks real approvals.
+Require the Actions stable-approval check and current branches. Reserve merges and bypasses for Ben.
+Protect the workflow, verifier, runtime and pinned public key. The base workflow starts after merge.
+Ben must verify the linked main workflow run for the exact head before merging.
+Isolate the Actions credential from PR code before provisioning. Do not use a broadly accessible repository secret.
+Actions needs separate read-only access to Truchsess via `TRUCHSESS_RELEASES_TOKEN`.
+Vercel variables do not supply it. Missing access blocks approval.
 
-Prepare the approval as one regular file of JSON with two-space indentation
-and a final newline. CI reads git objects from the PR and runs the base verifier.
-It verifies the published tag target, manifest bytes, release signature and
-signed identity with the pinned Truchsess public key. Review key rotation
-separately. The runtime checks the tag and digest again on every offer.
-Do not combine an approval with any other change.
+Use one regular JSON file with two-space indentation and a final newline. CI reads PR data
+through the GitHub API and verifies the published tag, manifest bytes, signature and signed
+identity with the pinned Truchsess key. Review key rotation separately. Each offer rechecks tag and digest.
 
 ## GitHub release integrity and download links
 

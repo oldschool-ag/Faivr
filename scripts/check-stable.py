@@ -1,4 +1,5 @@
 """Read only git objects from the PR. Run this verifier from the trusted base."""
+import base64
 import hashlib
 import json
 import re
@@ -47,22 +48,31 @@ def verify(record, api=github):
     require(signed["tag"] == tag and signed["commit"] == commit, "wrong signed identity")
 
 
-def check(base, head):
-    def git(*args):
-        return subprocess.check_output(["git", *args])
+def repo(path):
+    return json.loads(subprocess.check_output(["gh", "api", "repos/oldschool-ag/Faivr/" + path]))
 
-    paths = git("diff", "--no-renames", "--name-only", "-z", base + "..." + head).split(b"\0")[:-1]
-    if FILE.encode() not in paths:
-        return
-    require(len(paths) == 1, "approval must be the only file in the PR")
-    require(git("ls-tree", head, "--", FILE).startswith(b"100644 blob "), "expected regular file")
-    data = git("show", head + ":" + FILE)
-    if data == b"{}\n":  # explicit freeze, including revert of the first approval
-        return
+
+def check(base, head, api=repo):
+    changes = api(f"compare/{base}...{head}")["files"]
+    require(len(changes) < 300, "possibly truncated comparison")
+    if not any(FILE in (f["filename"], f.get("previous_filename")) for f in changes):
+        return {}
+    require(len(changes) == 1 and changes[0]["status"] == "modified", "approval must be the only file")
+    tree = api(f"git/trees/{head}?recursive=1")
+    require(not tree["truncated"], "incomplete tree")
+    entry, = [f for f in tree["tree"] if f["path"] == FILE]
+    require(entry["mode"] == "100644" and entry["size"] <= 512, "expected small regular file")
+    data = base64.b64decode(api("git/blobs/" + entry["sha"])["content"])
     record = json.loads(data)
-    require(data == (json.dumps(record, indent=2) + "\n").encode(), "use canonical JSON without duplicate fields")
-    verify(record)
+    require(data == (json.dumps(record, indent=2) + "\n").encode(), "expected canonical JSON")
+    require(isinstance(record, dict), "expected approval object")
+    return record
 
 
 if __name__ == "__main__":
-    check(*sys.argv[1:])
+    if len(sys.argv) == 3:
+        print(json.dumps(check(*sys.argv[1:])))
+    else:
+        approval = json.load(sys.stdin)
+        if approval != {}:
+            verify(approval)
