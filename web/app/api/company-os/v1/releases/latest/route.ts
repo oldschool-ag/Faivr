@@ -1,7 +1,6 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { authenticatedJson } from "@/lib/companyOs/http";
-import { getPgPool } from "@/lib/postgres";
 import { latestTruchsessRelease, ReleaseLookupError } from "@/lib/companyOs/truchsessReleases";
 
 export async function GET(req: NextRequest) {
@@ -18,12 +17,12 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "unsupported_release_channel" }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
   try {
-    const release = await latestTruchsessRelease(getPgPool());
+    const release = await latestTruchsessRelease();
     console.info(`[company-os-release] box=${auth.principal.instanceId} tag=${release.tag}`);
     return NextResponse.json(release, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const status = error instanceof ReleaseLookupError ? error.status : 502;
-    const reason = error instanceof ReleaseLookupError && /^release_(approval_(missing|changed|mismatch)|manifest_mismatch)$/.test(error.message)
+    const reason = error instanceof ReleaseLookupError && /^release_(approval_(missing|mismatch)|manifest_mismatch)$/.test(error.message)
       ? error.message : "release_unavailable";
     console.info(`[company-os-release] box=${auth.principal.instanceId} tag=none result=failed status=${status} reason=${reason}`);
     return NextResponse.json({ error: status === 503 ? "release_service_unavailable" : "release_unavailable" }, { status, headers: { "Cache-Control": "no-store" } });

@@ -1,3 +1,5 @@
+import stable from "@/truchsess-stable.json";
+
 type GithubAsset = { id: number; name: string; size: number; url: string; digest?: string | null };
 type GithubRelease = { tag_name: string; target_commitish: string; published_at: string | null; body: string | null; draft: boolean; prerelease: boolean; assets: GithubAsset[] };
 
@@ -32,21 +34,16 @@ async function githubJson<T>(url: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-type Approval = { pinned_tag: string; approved_tag: string; approved_commit: string; manifest_digest: string; approval_ref: string };
-type Store = { query: (sql: string) => Promise<{ rows: Approval[] }> };
-
-async function approvedRelease(pool: Store) {
-  const { rows } = await pool.query(
-    "SELECT pinned_tag, approved_tag, approved_commit, manifest_digest, approval_ref FROM company_os_release_channels WHERE channel='stable'",
-  );
-  const row = rows[0];
-  if (rows.length !== 1 || !row || row.pinned_tag !== row.approved_tag ||
-      !/^truchsess-iso-[A-Za-z0-9._-]+$/.test(row.approved_tag) ||
-      !/^[0-9a-f]{40}$/.test(row.approved_commit) ||
-      !/^sha256:[0-9a-f]{64}$/.test(row.manifest_digest) ||
-      !/^https:\/\/github\.com\/oldschool-ag\/truchsess\/issues\/860#issuecomment-[1-9][0-9]*$/.test(row.approval_ref))
+function approvedRelease(value: unknown) {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 3 ||
+      process.env.VERCEL_ENV === "preview")
     throw new ReleaseLookupError(503, "release_approval_missing");
-  return { tag: row.approved_tag, commit: row.approved_commit, manifestDigest: row.manifest_digest, reference: row.approval_ref };
+  const { tag, commit, manifestDigest } = value as Record<string, unknown>;
+  if (typeof tag !== "string" || !/^truchsess-iso-[A-Za-z0-9._-]+$/.test(tag) ||
+      typeof commit !== "string" || !/^[0-9a-f]{40}$/.test(commit) ||
+      typeof manifestDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(manifestDigest))
+    throw new ReleaseLookupError(503, "release_approval_missing");
+  return { tag, commit, manifestDigest };
 }
 
 async function immutableCommitForTag(tag: string) {
@@ -102,8 +99,8 @@ async function checksums(release: GithubRelease) {
   return maps.flat();
 }
 
-export async function latestTruchsessRelease(pool: Store) {
-  const approval = await approvedRelease(pool);
+export async function latestTruchsessRelease() {
+  const approval = approvedRelease(stable);
   const release = await githubJson<GithubRelease>(`https://api.github.com/repos/${repository}/releases/tags/${encodeURIComponent(approval.tag)}`);
   if (release.draft !== false || !release.published_at || release.tag_name !== approval.tag ||
       await immutableCommitForTag(approval.tag) !== approval.commit)
@@ -123,16 +120,11 @@ export async function latestTruchsessRelease(pool: Store) {
     const downloadUrl = await redirectUrl(asset);
     return { name: asset.name, size: asset.size, sha256, downloadUrl, downloadUrlExpiresAt: signedUrlExpiry(downloadUrl) };
   }));
-  // Preparing signed links takes time. A revoked or replaced approval invalidates the whole response.
-  const current = await approvedRelease(pool);
-  if (current.tag !== approval.tag || current.commit !== approval.commit ||
-      current.manifestDigest !== approval.manifestDigest || current.reference !== approval.reference)
-    throw new ReleaseLookupError(503, "release_approval_changed");
   return {
     channel: "stable",
     tag: release.tag_name,
     version: approval.commit,
-    approval: { tag: approval.tag, commit: approval.commit, manifestDigest: approval.manifestDigest },
+    approval,
     publishedAt: release.published_at,
     releaseNotes: (release.body ?? "").slice(0, 1000),
     totalDownloadBytes: assets.reduce((total, asset) => total + asset.size, 0),

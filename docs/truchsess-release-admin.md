@@ -14,40 +14,47 @@ Copy the token directly into Vercel as the production and preview environment
 variable named `TRUCHSESS_RELEASES_TOKEN`. Do not put it in Git, a shell command,
 or a build log.
 
-## Database migration
+## Approve one release in GitHub
 
-No manual SQL step is required. Every Vercel production and preview deployment runs
-the Store migration runner before Next.js builds. Neon’s Vercel integration provides
-the matching deployment-scoped direct URL as `DATABASE_URL_UNPOOLED`; it is never
-printed. The runner verifies it targets the same Neon host, port, and database path as
-`DATABASE_URL` after normalizing only Neon’s `-pooler` hostname suffix. `STORE_MIGRATIONS_DATABASE_URL`
-is an optional documented override for a separately scoped direct URL and is held to
-the same deployment-database check.
+Ben needs only GitHub. No database action or terminal is needed. The existing
+Vercel migration runner is unchanged. This feature adds no migration and ignores
+the legacy pin. Do not use the previous pin instructions.
 
-## Approve or stop stable offers
+1. Before the first deployment, isolate client updates. An empty file (`{}`)
+   stops stable offers with HTTP 503. A legacy pin proves neither who approved
+   the release nor which bytes it named. An unpinned legacy store selects the
+   newest build. All enrolled boxes share stable. Older updaters with GitHub
+   credentials can bypass store errors until Truchsess #929. Do not deliver
+   a client box on that basis.
+2. After the required testing under Truchsess §8, open the prepared approval PR.
+   In **Files changed**, check that only `web/truchsess-stable.json` changed.
+   Match `tag`, `commit` (40 lowercase hex digits) and `manifestDigest`
+   (`sha256:` plus 64 lowercase hex digits) against the tested signed manifest.
+3. Check **stable-approval** and web CI on this exact revision. Stop on missing
+   or failing checks. Only Ben (BvL13) merges. Wait for the main deployment
+   to be Ready in Vercel. Confirm the offered version on an enrolled test box.
+   Preview deployments refuse offers. A failed deployment leaves the old offer.
+4. To go back, use **Revert** on the approval PR. Review its one-file diff and
+   checks again before merging. Reverting the first approval restores `{}`.
+   For an urgent stop isolate clients while the deployment changes. Old instances
+   and issued links can outlive the merge. A revert cannot undo an installation.
+   Never roll back the app to a build with a different or uncontrolled offer.
 
-Stable covers every enrolled box. Missing approval stops offers, including for
-existing tag-only pins. There is no automatic promotion. Test candidates offline.
-Before rollout, keep the old store pinned to an approved build until every old
-instance is drained. Do not clear a pin on the old store or roll back to it
-without first restoring and verifying an approved pin. Old code selects newest
-when unpinned. Keep clients offline if this cannot be verified.
+## Prerequisites for maintainers
 
-Ben records the exact tag, full commit and SHA-256 of the signed
-`.release.json` file on oldschool-ag/truchsess#860 after testing. The trusted
-operator must verify the original BvL13 comment and all three values. The
-command records the URL for audit. It cannot authenticate a GitHub comment.
-Use the configured store-admin environment at the repository root.
+Before relying on this, require the approval check and restrict merges and
+bypasses to Ben. Protect the verifier, workflow, runtime and release public key.
+A green job alone cannot identify a future merger. Give the isolated GitHub
+Actions verifier read-only Contents access to private oldschool-ag/truchsess via
+`TRUCHSESS_RELEASES_TOKEN`. Vercel variables do not supply Actions credentials.
+The empty bootstrap needs no private read. Missing access blocks real approvals.
 
-```sh
-node web/scripts/store-release-admin.mjs set-stable "$TAG" "$COMMIT" "sha256:$MANIFEST_SHA256" "$COMMENT_URL"
-```
-
-Use lowercase hex. Check the returned row and confirm the same offer on an
-enrolled test box. A missing or changed artifact blocks offers. To revoke,
-run `node web/scripts/store-release-admin.mjs clear` on REL1. Editing a GitHub
-comment alone does not revoke. Previously issued URLs may remain valid until
-expiry. Keep alternate update sources off client boxes.
+Prepare the approval as one regular file of JSON with two-space indentation
+and a final newline. CI reads git objects from the PR and runs the base verifier.
+It verifies the published tag target, manifest bytes, release signature and
+signed identity with the pinned Truchsess public key. Review key rotation
+separately. The runtime checks the tag and digest again on every offer.
+Do not combine an approval with any other change.
 
 ## GitHub release integrity and download links
 

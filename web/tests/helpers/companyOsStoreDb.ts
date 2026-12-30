@@ -41,7 +41,7 @@ export function createStoreDb() {
     CREATE TABLE company_os_ai_audit(id uuid PRIMARY KEY,tenant_id uuid NOT NULL,instance_id uuid NOT NULL,action text NOT NULL,actor text NOT NULL,detail jsonb NOT NULL,created_at timestamptz DEFAULT now());
     CREATE TABLE company_os_plan_audit(id uuid PRIMARY KEY,plan_id text,box_plan_id uuid,action text NOT NULL,administrator text NOT NULL,detail jsonb NOT NULL,created_at timestamptz DEFAULT now());
     CREATE TABLE company_os_enrolment_codes(code_hash text PRIMARY KEY,tenant_id uuid,label text,created_by text,created_at timestamptz DEFAULT now(),expires_at timestamptz,used_at timestamptz,instance_id uuid,key_id text,owner_email text);
-    CREATE TABLE company_os_release_channels(channel text PRIMARY KEY,pinned_tag text,approved_tag text,approved_commit text,manifest_digest text,approval_ref text,updated_at timestamptz DEFAULT now());
+    CREATE TABLE company_os_release_channels(channel text PRIMARY KEY,pinned_tag text,updated_at timestamptz DEFAULT now());
   `);
   const adapter = db.adapters.createPg();
   return { db, pool: new adapter.Pool() as unknown as import("pg").Pool };
