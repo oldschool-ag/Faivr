@@ -47,7 +47,11 @@ bypasses to Ben. Protect the verifier, workflow, runtime and release public key.
 A green job alone cannot identify a future merger. Give the isolated GitHub
 Actions verifier read-only Contents access to private oldschool-ag/truchsess via
 `TRUCHSESS_RELEASES_TOKEN`. Vercel variables do not supply Actions credentials.
-The empty bootstrap needs no private read. Missing access blocks real approvals.
+The base-only workflow starts after this bootstrap lands. Confirm the
+stable-approval status points at the trusted run for that exact PR head.
+Protect credential access from arbitrary workflows before provisioning it.
+Require branches to be up to date and verify access before the first approval.
+Missing access blocks real approvals.
 
 Prepare the approval as one regular file of JSON with two-space indentation
 and a final newline. CI reads git objects from the PR and runs the base verifier.

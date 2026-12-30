@@ -90,24 +90,3 @@ jobs:
         # one file after the other: the files share the database and each creates its own schema
         # (their setup runs CREATE EXTENSION, which races when two files start at once)
         run: npm run test:postgres
-
-  stable-approval:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify stable approval from trusted base
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: ${{ secrets.TRUCHSESS_RELEASES_TOKEN }}
-        run: |
-          if test -f scripts/check-stable.py; then
-            python3 -I scripts/check-stable.py HEAD "$HEAD_SHA"
-          else
-            # Bootstrap only the empty file before main contains the verifier.
-            git show "$HEAD_SHA:web/truchsess-stable.json" | cmp - <(echo '{}')
-          fi
