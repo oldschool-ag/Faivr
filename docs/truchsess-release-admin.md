@@ -3,39 +3,36 @@
 The Store reads release metadata for enrolled Truchsess boxes from the private
 `oldschool-ag/truchsess` repository. It never stores or streams the release bytes.
 
-## GitHub token and Vercel configuration
+The Vercel production deployment needs `TRUCHSESS_RELEASES_TOKEN` scoped to
+read-only Contents for oldschool-ag/truchsess. Never expose it to PR code.
 
-In GitHub, open **Settings → Developer settings → Personal access tokens → Fine-grained
-tokens → Generate new token**. Set the resource owner to **oldschool-ag**, select
-**Only select repositories** and choose **truchsess** only. Under repository
-permissions, set **Contents** to **Read-only**. Do not grant any other permission.
+## Approve one release in GitHub
 
-Copy the token directly into Vercel as the production and preview environment
-variable named `TRUCHSESS_RELEASES_TOKEN`. Do not put it in Git, a shell command,
-or a build log.
+1. Isolate clients first. All boxes share stable. The empty record (`{}`) stops offers with HTTP 503.
+   Legacy pins cannot prove approval and no pin selects newest. Older updaters can bypass errors
+   via GitHub until Truchsess #929. Keep them isolated. No database action is needed.
+2. After Truchsess §8 testing, open the prepared PR. In **Files changed** expect only
+   `web/truchsess-stable.json`. Match `tag`, `commit` (40 lowercase hex digits) and
+   `manifestDigest` (`sha256:` plus 64 lowercase hex digits) to the tested signed manifest.
+3. Only Ben (BvL13) merges after **stable-approval** and web CI pass on that revision.
+   Wait for Vercel Production to show Ready. Confirm the version on an enrolled test box.
+   Preview refuses offers. A failed deployment leaves the old offer.
+4. Use **Revert** on the approval PR and repeat the checks. The first revert restores `{}`.
+   Isolate clients during emergencies. Old instances and links can outlive a merge.
+   Reverting cannot undo installation. Rolling back the app can restore uncontrolled offers.
 
-## Database migration
+## Prerequisites for maintainers
 
-No manual SQL step is required. Every Vercel production and preview deployment runs
-the Store migration runner before Next.js builds. Neon’s Vercel integration provides
-the matching deployment-scoped direct URL as `DATABASE_URL_UNPOOLED`; it is never
-printed. The runner verifies it targets the same Neon host, port, and database path as
-`DATABASE_URL` after normalizing only Neon’s `-pooler` hostname suffix. `STORE_MIGRATIONS_DATABASE_URL`
-is an optional documented override for a separately scoped direct URL and is held to
-the same deployment-database check.
+Require the Actions stable-approval check and current branches. Reserve merges and bypasses for Ben.
+Protect the workflow, verifier, runtime and pinned public key. The base workflow starts after merge.
+Ben must verify the linked main workflow run for the exact head before merging.
+Isolate the Actions credential from PR code before provisioning. Do not use a broadly accessible repository secret.
+Actions needs separate read-only access to Truchsess via `TRUCHSESS_RELEASES_TOKEN`.
+Vercel variables do not supply it. Missing access blocks approval.
 
-## Hold back or resume stable updates
-
-From the repository root in the configured Store-admin environment:
-
-```sh
-node web/scripts/store-release-admin.mjs set-stable truchsess-iso-20261011-8f10bc7
-node web/scripts/store-release-admin.mjs clear
-```
-
-Replace the example tag with the reviewed release you want boxes to receive.
-`set-stable` pins enrolled boxes to that exact release tag. `clear` returns stable
-to the newest published `truchsess-iso-*` release.
+Use one regular JSON file with two-space indentation and a final newline. CI reads PR data
+through the GitHub API and verifies the published tag, manifest bytes, signature and signed
+identity with the pinned Truchsess key. Review key rotation separately. Each offer rechecks tag and digest.
 
 ## GitHub release integrity and download links
 
@@ -50,7 +47,7 @@ GitHub normally returns download links lasting about 60 minutes for large assets
 The Store accepts links with valid `jwt` and `se` expiry values whose earlier expiry
 is still in the future and at most 70 minutes away. It reports that actual expiry,
 without extending it or rewriting signed URLs. Expired, unverifiable, or longer-lived
-links make the release unavailable. Metadata stays cached for five minutes; each
+links make the release unavailable. Metadata is fetched on every check. Each
 request fetches fresh download links and the response remains `private, no-store`.
 
 The response includes the closure, its signature, the release manifest and its

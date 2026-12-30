@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const stable = vi.hoisted(() => ({ value: {} as unknown }));
+vi.mock("@/truchsess-stable.json", () => ({ get default() { return stable.value; } }));
+
 const holder = vi.hoisted(() => ({ pool: null as unknown as import("pg").Pool }));
 vi.mock("@/lib/postgres", () => ({ getPgPool: () => holder.pool }));
 
@@ -9,9 +12,10 @@ import { GET as latestRelease } from "@/app/api/company-os/v1/releases/latest/ro
 import { enrol, } from "@/app/api/company-os/v1/storeHandlers";
 import { createStoreDb, ed25519Pair, signedRequest, type Appliance } from "./helpers/companyOsStoreDb";
 import { issueEnrolmentCode } from "@/lib/companyOs/privateStore";
-import { resetTruchsessReleaseCacheForTests, signedUrlExpiry } from "@/lib/companyOs/truchsessReleases";
+import { signedUrlExpiry } from "@/lib/companyOs/truchsessReleases";
 
 const tag = "truchsess-iso-2026.10.11";
+const valid = { tag, commit: "f".repeat(40), manifestDigest: "sha256:" + "c".repeat(64) };
 const assetApi = "https://api.github.com/repos/oldschool-ag/truchsess/releases/assets/42";
 const checksumApi = "https://api.github.com/repos/oldschool-ag/truchsess/releases/assets/43";
 const embeddingApi = "https://api.github.com/repos/oldschool-ag/truchsess/releases/assets/47";
@@ -75,7 +79,7 @@ function releaseFetch(assetNames: readonly string[], releaseTag = realTag) {
   const release = { tag_name: releaseTag, target_commitish: "main", published_at: "2026-10-15T20:00:00Z", body: "Real release fixture", draft: false, prerelease: false, assets };
   return vi.fn(async (input: string | URL) => {
     const url = String(input);
-    if (url.includes("/releases?per_page=100")) return new Response(JSON.stringify([release]), { status: 200 });
+    if (url.endsWith(`/releases/tags/${releaseTag}`)) return new Response(JSON.stringify(release), { status: 200 });
     if (url.endsWith(`/git/ref/tags/${releaseTag}`)) return new Response(JSON.stringify({ object: { type: "commit", sha: "2".repeat(40) } }), { status: 200 });
     const asset = assets.find(candidate => candidate.url === url);
     if (asset) return new Response(null, { status: 302, headers: { location: signedUrl(`release-${asset.id}`) } });
@@ -91,16 +95,21 @@ describe("latest Truchsess release", () => {
   let enrolmentCode: string;
   let fetchMock: ReturnType<typeof vi.fn>;
 
+  function approveFixture(names: readonly string[], name: string) {
+    const index = names.findIndex(asset => asset.endsWith(".release.json"));
+    stable.value = { tag: name, commit: "2".repeat(40), manifestDigest: "sha256:" + String(index % 9 + 1).repeat(64) };
+  }
+
   beforeEach(async () => {
     const created = createStoreDb();
     holder.pool = created.pool;
+    stable.value = valid;
     process.env.TRUCHSESS_RELEASES_TOKEN = "test-token";
     const issued = await issueEnrolmentCode({ label: "T66 box", createdBy: "test" });
     enrolmentCode = issued.code;
     appliance = { tenantId: issued.tenantId, instanceId: "", keyId: "", keys: ed25519Pair() };
     fetchMock = githubFetch();
     vi.stubGlobal("fetch", fetchMock);
-    resetTruchsessReleaseCacheForTests();
     const response = await enrol(new NextRequest("https://store.faivr.test/api/company-os/v1/enrol", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enrolmentCode, appliancePublicKeyPem: appliance.keys.publicPem, label: "T66 box" }) }));
     const enrolled = await body(response);
     appliance.instanceId = enrolled.instanceId as string;
@@ -111,16 +120,16 @@ describe("latest Truchsess release", () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     delete process.env.TRUCHSESS_RELEASES_TOKEN;
-    resetTruchsessReleaseCacheForTests();
     await holder.pool.end();
   });
 
-  it("serves newest stable release assets only to an enrolled signed box", async () => {
+  it("serves approved stable release assets only to an enrolled signed box", async () => {
     const response = await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
     const payload = await body(response);
     expect(response.status).toBe(200);
     expect(payload.tag).toBe(tag);
     expect(payload.version).toBe("f".repeat(40));
+    expect(payload.approval).toEqual(valid);
     expect(payload.releaseNotes).toBe("Release notes");
     expect(payload.assets).toEqual(expect.arrayContaining([expect.objectContaining({ name: "truchsess-closure.nar", sha256: `sha256:${"a".repeat(64)}` })]));
     expect(JSON.stringify(payload)).not.toContain("truchsess.iso");
@@ -151,6 +160,7 @@ describe("latest Truchsess release", () => {
   });
 
   it("passes every required asset from the real 2306ef4 release fixture", async () => {
+    approveFixture(realReleaseAssetNames, realTag);
     fetchMock = releaseFetch(realReleaseAssetNames);
     vi.stubGlobal("fetch", fetchMock);
     const response = await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
@@ -179,6 +189,7 @@ describe("latest Truchsess release", () => {
       "truchsess-system-20261015-split.release.json.sig",
       "truchsess-system-20261015-split.SHA256SUMS",
     ];
+    approveFixture(splitAssets, "truchsess-iso-20261015-split");
     fetchMock = releaseFetch(splitAssets, "truchsess-iso-20261015-split");
     vi.stubGlobal("fetch", fetchMock);
     const response = await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
@@ -194,15 +205,44 @@ describe("latest Truchsess release", () => {
       expect(names).not.toContain(excluded);
   });
 
-  it("logs the newest release tag once when no release manifest remains without changing the response", async () => {
-    fetchMock = githubFetch({ noReleaseManifest: true });
-    vi.stubGlobal("fetch", fetchMock);
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const response = await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
-    expect(response.status).toBe(200);
-    expect(((await body(response)).assets as Array<{ name: string }>).some(asset => asset.name.endsWith(".release.json"))).toBe(false);
-    expect(error).toHaveBeenCalledTimes(1);
-    expect(error).toHaveBeenCalledWith(expect.stringContaining(tag));
+  const offer = () => latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
+
+  it.each([null, {}, { tag }, { ...valid, tag: "" }, { ...valid, commit: "" }, { ...valid, manifestDigest: "" }, { ...valid, extra: 1 }])(
+    "refuses incomplete or malformed approval %j before GitHub", async value => {
+      const log = vi.spyOn(console, "info");
+      stable.value = value;
+      expect((await offer()).status).toBe(503);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("status=503 reason=release_approval_missing"));
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+  it("never offers a pending approval from a Vercel preview", async () => {
+    vi.stubEnv("VERCEL_ENV", "preview");
+    try {
+      expect((await offer()).status).toBe(503);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(["tag", "commit", "manifest", "missing", "duplicate", "draft"])("holds on %s after a valid offer", async change => {
+    expect((await offer()).status).toBe(200);
+    const release = githubRelease({ noReleaseManifest: change === "missing" });
+    if (change === "tag") release.tag_name += "-other";
+    if (change === "draft") release.draft = true;
+    const manifest = release.assets.find(asset => asset.id === 45);
+    if (manifest && change === "manifest") manifest.digest = "sha256:" + "a".repeat(64);
+    if (manifest && change === "duplicate") release.assets.push(manifest);
+    fetchMock.mockImplementationOnce(async () => {
+      return Response.json(release);
+    });
+    const log = vi.spyOn(console, "info");
+    if (change === "commit") fetchMock.mockResolvedValueOnce(Response.json({ object: { type: "commit", sha: "1".repeat(40) } }));
+    const response = await offer();
+    expect(response.status).toBe(503);
+    const reason = ["manifest", "duplicate", "missing"].includes(change) ? "release_manifest_mismatch" : "release_approval_mismatch";
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("status=503 reason=" + reason));
+    expect(await body(response)).toEqual({ error: "release_service_unavailable" });
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/releases?"))).toBe(false);
   });
 
   it("denies a box without a release entitlement", async () => {
@@ -212,12 +252,10 @@ describe("latest Truchsess release", () => {
     expect(await body(response)).toEqual({ error: "Invalid Company OS signature" });
   });
 
-  it("serves a pinned stable tag and returns a plain unavailable response without a token", async () => {
-    await holder.pool.query("INSERT INTO company_os_release_channels(channel,pinned_tag) VALUES('stable',$1)", [tag]);
+  it("serves an approved stable tag and returns a plain unavailable response without a token", async () => {
     const pinned = await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
     expect(pinned.status).toBe(200);
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith(`/releases/tags/${tag}`))).toBe(true);
-    resetTruchsessReleaseCacheForTests();
     delete process.env.TRUCHSESS_RELEASES_TOKEN;
     const missing = await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
     expect(missing.status).toBe(503);
@@ -274,7 +312,7 @@ describe("latest Truchsess release", () => {
     expect(await body(response)).toEqual({ error: "release_unavailable" });
   });
 
-  it("caches release metadata but requests fresh signed URLs with no-store responses", async () => {
+  it("refreshes release metadata and requests fresh signed URLs with no-store responses", async () => {
     fetchMock = githubFetch({ varyingUrls: true });
     vi.stubGlobal("fetch", fetchMock);
     const first = await latestRelease(signedRequest(appliance, "GET", "/api/company-os/v1/releases/latest?channel=stable"));
@@ -284,7 +322,7 @@ describe("latest Truchsess release", () => {
     expect(first.headers.get("Cache-Control")).toBe("private, no-store");
     expect(second.headers.get("Cache-Control")).toBe("private, no-store");
     expect(firstAsset.downloadUrl).not.toBe(secondAsset.downloadUrl);
-    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("/releases?per_page=100")).length).toBe(1);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("/releases/tags/")).length).toBe(2);
   });
 
   it("returns 401 when signed identity headers are absent", async () => {
