@@ -1,4 +1,3 @@
-"""Read only git objects from the PR. Run this verifier from the trusted base."""
 import base64
 import hashlib
 import json
@@ -53,16 +52,19 @@ def repo(path):
 
 
 def check(base, head, api=repo):
-    changes = api(f"compare/{base}...{head}")["files"]
-    require(len(changes) < 300, "possibly truncated comparison")
-    if not any(FILE in (f["filename"], f.get("previous_filename")) for f in changes):
+    def files(sha):
+        tree = api(f"git/trees/{sha}?recursive=1")
+        require(tree["truncated"] is False, "incomplete tree")
+        # web is the only ancestor whose tree ID must change with FILE.
+        return {f["path"]: (f["mode"], f["sha"], f.get("size")) for f in tree["tree"] if f["path"] != "web"}
+
+    before, after = files(base), files(head)
+    old, new = before.pop(FILE, None), after.pop(FILE, None)
+    if old == new:
         return {}
-    require(len(changes) == 1 and changes[0]["status"] == "modified", "approval must be the only file")
-    tree = api(f"git/trees/{head}?recursive=1")
-    require(not tree["truncated"], "incomplete tree")
-    entry, = [f for f in tree["tree"] if f["path"] == FILE]
-    require(entry["mode"] == "100644" and entry["size"] <= 512, "expected small regular file")
-    data = base64.b64decode(api("git/blobs/" + entry["sha"])["content"])
+    require(before == after, "approval must be the only file")
+    require(new and new[0] == "100644" and new[2] <= 512, "expected small regular file")
+    data = base64.b64decode(api("git/blobs/" + new[1])["content"])
     record = json.loads(data)
     require(data == (json.dumps(record, indent=2) + "\n").encode(), "expected canonical JSON")
     require(isinstance(record, dict), "expected approval object")
